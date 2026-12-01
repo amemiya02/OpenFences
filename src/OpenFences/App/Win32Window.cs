@@ -124,8 +124,7 @@ public sealed class Win32SyncContext : SynchronizationContext
 
 public static class Log
 {
-    private static readonly string s_path = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenFences", "openfences.log");
+    private static readonly string s_path = AppPaths.File("openfences.log");
     private static readonly Lock s_lock = new();
 
     public static void Info(string msg) => Write("INFO", msg);

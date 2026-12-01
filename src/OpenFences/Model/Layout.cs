@@ -17,6 +17,10 @@ public sealed class FenceModel
     public List<string> Items { get; set; } = [];
     /// <summary>Icon size in logical pixels; 0 = follow the desktop's icon size.</summary>
     public int IconSize { get; set; }
+    /// <summary>Background transparency in percent: 0 = solid acrylic, 100 = only icons and labels.</summary>
+    public int Transparency { get; set; }
+
+    public static int ClampTransparency(int percent) => Math.Clamp(percent, 0, 100);
 }
 
 public sealed class LayoutDocument
@@ -27,6 +31,11 @@ public sealed class LayoutDocument
     public uint? OriginalFolderFlags { get; set; }
     /// <summary>Peek a rolled-up fence open while hovering it.</summary>
     public bool HoverPeek { get; set; } = true;
+    /// <summary>Check GitHub releases for a newer version (at most once a day).</summary>
+    public bool CheckForUpdates { get; set; } = true;
+    public DateTimeOffset? LastUpdateCheck { get; set; }
+    /// <summary>A version the user chose to skip.</summary>
+    public string? SkippedVersion { get; set; }
 }
 
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
@@ -44,7 +53,7 @@ public sealed class LayoutStore
     public LayoutStore(string path) => _path = path;
 
     public static string DefaultPath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenFences", "layout.json");
+        App.AppPaths.File("layout.json");
 
     public LayoutDocument Load()
     {

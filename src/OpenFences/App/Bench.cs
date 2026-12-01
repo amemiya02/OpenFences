@@ -49,7 +49,7 @@ internal sealed class PerfRecorder
             return v[(int)Math.Min(v.Length - 1, q * v.Length)];
         }
         proc.Refresh();
-        sb.AppendLine($"fence {f.Body.W}x{f.Body.H}px, {items} items, {N} frames in {sw.Elapsed.TotalMilliseconds:F0} ms ({N / sw.Elapsed.TotalSeconds:F0} fps)");
+        sb.AppendLine($"fence {f.Body.W}x{f.Body.H}px, {items} items ({f.LastDrawnItems} drawn after culling), {N} frames in {sw.Elapsed.TotalMilliseconds:F0} ms ({N / sw.Elapsed.TotalSeconds:F0} fps)");
         sb.AppendLine($"managed draw-call code  p50 {P(x => x.Item1, .5):F3} ms  p99 {P(x => x.Item1, .99):F3} ms");
         sb.AppendLine($"D2D rasterise (EndDraw) p50 {P(x => x.Item2, .5):F3} ms  p99 {P(x => x.Item2, .99):F3} ms");
         sb.AppendLine($"UpdateLayeredWindow     p50 {P(x => x.Item3, .5):F3} ms  p99 {P(x => x.Item3, .99):F3} ms");
@@ -76,7 +76,7 @@ internal sealed class PerfRecorder
         sb.AppendLine($"managed layout (Cell + HitTest) {ms2.Elapsed.TotalNanoseconds / 1_000_000:F1} ns/item  [{acc}]");
         sb.AppendLine($"render target: {Environment.GetEnvironmentVariable("OPENFENCES_RENDER") ?? "software (default)"}");
 
-        string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OpenFences", "bench.txt");
+        string path = AppPaths.File("bench.txt");
         File.WriteAllText(path, sb.ToString());
     }
 }

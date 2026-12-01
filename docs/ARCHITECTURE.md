@@ -89,9 +89,14 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
 3. **Dragging out of a fence onto the bare desktop cancels the OLE drop** (`FenceDropSource`) and
    repositions the icon itself. Letting Explorer's desktop drop target handle it could move a
    Public-Desktop shortcut into the user's Desktop (a UAC prompt) or create "- Copy" duplicates.
-4. Deleted items are **not** removed from their fence. Apps that save via delete+rename would
+4. **Accept whatever drop effect the source allows** for items the fence re-files itself. Special
+   shell folders only allow LINK. External drops are forwarded to the desktop folder's own drop
+   target, then adopted by what *arrives* (`ArrivalMatcher`), never by a guessed file name.
+5. Test, benchmark and diagnostic modes never write the user's layout or change Explorer
+   settings, and `OPENFENCES_DATA_DIR` isolates them completely.
+6. Deleted items are **not** removed from their fence. Apps that save via delete+rename would
    otherwise lose fence membership. Missing items are simply not drawn.
-5. Never let an exception unwind through `WndProc`. It runs on a thread whose input queue is
+7. Never let an exception unwind through `WndProc`. It runs on a thread whose input queue is
    attached to Explorer's.
 
 ## 4. Threads

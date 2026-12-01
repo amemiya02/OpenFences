@@ -31,12 +31,12 @@ internal sealed unsafe class FenceManager : IDisposable
     private readonly HashSet<(string, int)> _iconPending = [];
     private readonly Dictionary<string, POINT> _parkedAt = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Guid, List<DesktopItem>> _itemsCache = [];
-    private readonly Dictionary<string, (FenceWindow Fence, int Index, long Expires)> _pendingAdopt = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<(ArrivalMatcher Matcher, FenceWindow Fence, int Index)> _arrivals = [];
+    private readonly DesktopDropForwarder _extDrop;
     private Dictionary<string, DesktopItem> _index = new(StringComparer.OrdinalIgnoreCase);
     private POINT _spacing = new(76, 100);
     private bool _parkOffscreen = true, _refreshing, _refreshAgain, _shutdown, _reattaching;
     private long _lastTick;
-    private IDropTarget? _extTarget;
     private int _reattachTries;
 
     public Renderer Renderer { get; } = new();
@@ -55,6 +55,7 @@ internal sealed unsafe class FenceManager : IDisposable
     public FenceManager(nint host, SynchronizationContext ui)
     {
         _host = host;
+        _extDrop = new DesktopDropForwarder(host);
         _icons = new IconLoader(ui);
         Document = _store.Load();
         try { DropHelper = ComHelper.Create<IDropTargetHelper>(ShellGuids.CLSID_DragDropHelper, Native.CLSCTX_INPROC_SERVER); }
@@ -141,10 +142,11 @@ internal sealed unsafe class FenceManager : IDisposable
                 _itemsCache.Clear();
 
                 long now = Environment.TickCount64;
-                foreach (var (name, p) in _pendingAdopt.ToList())
+                foreach (var a in _arrivals.ToList())
                 {
-                    if (index.ContainsKey(name)) { _pendingAdopt.Remove(name); AdoptCore([name], p.Fence, p.Index); }
-                    else if (now > p.Expires) _pendingAdopt.Remove(name);
+                    var arrived = a.Matcher.Match(snap.Items.Select(i => i.ParsingName), IsFenced, now);
+                    if (arrived.Count > 0 && _fences.Contains(a.Fence)) AdoptCore(arrived, a.Fence, a.Index);
+                    if (a.Matcher.IsDone(now)) _arrivals.Remove(a);
                 }
 
                 foreach (var f in _fences) f.OnItemsChanged();
@@ -428,6 +430,14 @@ internal sealed unsafe class FenceManager : IDisposable
         MembershipChanged();
     }
 
+    /// <summary>True when Explorer refused off-screen parking and icons hide beneath (opaque) fences.</summary>
+    public bool ParksBeneathFences => !_parkOffscreen;
+
+    public void ApplyTransparencyToAll(int percent)
+    {
+        foreach (var f in _fences) f.SetTransparency(percent);
+    }
+
     public void SetFencesVisible(bool visible)
     {
         FencesVisible = visible;
@@ -599,59 +609,35 @@ internal sealed unsafe class FenceManager : IDisposable
 
     private void SaveNow()
     {
+        if (BenchMode) return; // benchmarks may run next to a real instance: never write its layout
         try { _store.Save(Document); }
         catch (Exception ex) { Log.Error("Saving layout failed", ex); }
     }
 
     // ---- external drops (files from other folders / apps) ------------------------------------
 
-    public uint ExternalDragEnter(nint data, uint keys, POINT pt, uint allowed)
-    {
-        ComHelper.Dispose(_extTarget);
-        _extTarget = null;
-        if (ShellOps.Desktop.CreateViewObject(_host, typeof(IDropTarget).GUID, out nint p) >= 0 && p != 0)
-            _extTarget = ComHelper.Wrap<IDropTarget>(p);
-        if (_extTarget is null) return DropEffect.None;
-        uint eff = allowed;
-        _extTarget.DragEnter(data, keys, new POINTL { x = pt.X, y = pt.Y }, ref eff);
-        return eff;
-    }
+    public uint ExternalDragEnter(nint data, uint keys, POINT pt, uint allowed) => _extDrop.DragEnter(data, keys, pt, allowed);
 
-    public uint ExternalDragOver(uint keys, POINT pt, uint allowed)
-    {
-        if (_extTarget is null) return DropEffect.None;
-        uint eff = allowed;
-        _extTarget.DragOver(keys, new POINTL { x = pt.X, y = pt.Y }, ref eff);
-        return eff;
-    }
+    public uint ExternalDragOver(uint keys, POINT pt, uint allowed) => _extDrop.DragOver(keys, pt, allowed);
 
-    public void ExternalDragLeave()
-    {
-        _extTarget?.DragLeave();
-        ComHelper.Dispose(_extTarget);
-        _extTarget = null;
-    }
+    public void ExternalDragLeave() => _extDrop.DragLeave();
 
-    /// <summary>Lets the shell copy/move the files onto the desktop, then adopts them when they appear.</summary>
+    /// <summary>
+    /// Lets the shell copy/move/link the items onto the desktop exactly as a desktop drop would,
+    /// then adopts what actually *arrives* (see <see cref="ArrivalMatcher"/>). Predicting the
+    /// resulting name is not enough: choosing "Keep both" on a name collision produces "x (2)", linking a special folder creates
+    /// "This PC - Shortcut.lnk", and virtual sources (zip viewers, browsers, mail) report no paths.
+    /// </summary>
     public uint ExternalDrop(nint data, uint keys, POINT pt, uint allowed, FenceWindow fence, int index)
     {
-        if (_extTarget is null) return DropEffect.None;
         var names = ShellOps.NamesFromDataObject(data);
-        uint eff = allowed;
-        _extTarget.Drop(data, keys, new POINTL { x = pt.X, y = pt.Y }, ref eff);
-        ComHelper.Dispose(_extTarget);
-        _extTarget = null;
-
-        string? desk = ShellOps.DesktopDirectory();
-        if (desk is not null && eff != DropEffect.None)
+        var before = _index.Keys.ToList();
+        uint eff = _extDrop.Drop(data, keys, pt, allowed);
+        if (eff != DropEffect.None)
         {
-            long expires = Environment.TickCount64 + 60_000;
-            foreach (var n in names)
-            {
-                string fileName = Path.GetFileName(n.TrimEnd('\\'));
-                if (fileName.Length == 0) continue;
-                _pendingAdopt[Path.Combine(desk, fileName)] = (fence, index++, expires);
-            }
+            var expected = _extDrop.ExpectedDesktopNames(names).ToList();
+            _arrivals.Add((new ArrivalMatcher(before, expected, names.Count > 0 ? names.Count : null,
+                Environment.TickCount64), fence, index));
             RequestRefresh();
         }
         return eff;
@@ -685,6 +671,8 @@ internal sealed unsafe class FenceManager : IDisposable
     /// </summary>
     private void RestoreDesktop(List<(Pidl, POINT)> moves)
     {
+        // A benchmark may run next to a live instance; restoring flags would un-hide that instance's icons.
+        if (BenchMode) return;
         try
         {
             if (moves.Count > 0 && !_bridge.PositionAsync(moves).Wait(TimeSpan.FromSeconds(5)))

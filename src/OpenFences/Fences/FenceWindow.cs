@@ -80,6 +80,9 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
     private float MaxScroll => MathF.Max(0, Grid.ContentHeight - ViewH);
 
     public RectI VisibleRect => Body with { H = (int)CurrentH };
+
+    /// <summary>Items actually drawn in the last frame (after culling) — for --bench.</summary>
+    public int LastDrawnItems { get; private set; }
     public bool IsRolledUp => _rollTarget >= 1;
 
     // ---- window lifetime ----------------------------------------------------------------
@@ -192,22 +195,28 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         var body = new RawRectF(m, m, m + Body.W, m + CurrentH);
         float rad = Radius;
 
+        float a = BackgroundOpacity;
+
         // Soft shadow: a few concentric strokes (cheap, no effects pipeline needed).
         for (int i = 1; i <= m; i++)
         {
             float t = 1 - (i - 1) / (float)m;
-            var c = theme.Shadow.WithAlpha(theme.Shadow.A * t * t * 0.5f);
+            var c = theme.Shadow.WithAlpha(theme.Shadow.A * t * t * 0.5f * a);
             rt.DrawRoundedRectangle(Rounded(Inflate(body, i - 0.5f), rad + i), r.Brush(c), 1f);
         }
 
-        // Acrylic: blurred wallpaper (screen-aligned) + tint + noise + hairline stroke.
+        // Acrylic: blurred wallpaper (screen-aligned) + tint + noise + hairline stroke, all scaled by
+        // the fence's transparency. Even at 100 % a faint residue (alpha ≥ 2 %) remains so the
+        // layered window keeps receiving clicks over its whole body.
         var bodyRR = Rounded(body, rad);
         var wall = r.WallpaperBrush(Body.X - m, Body.Y - m);
-        if (wall is not null) rt.FillRoundedRectangle(ref bodyRR, wall);
-        else rt.FillRoundedRectangle(ref bodyRR, r.Brush(theme.Tint));
-        rt.FillRoundedRectangle(ref bodyRR, r.Brush(theme.Tint.WithAlpha(theme.TintOpacity)));
-        rt.FillRoundedRectangle(ref bodyRR, r.NoiseBrush());
-        var focusStroke = _dropIndex >= 0 ? theme.Accent : theme.Stroke;
+        if (wall is not null) { wall.Opacity = a; rt.FillRoundedRectangle(ref bodyRR, wall); }
+        else rt.FillRoundedRectangle(ref bodyRR, r.Brush(theme.Tint.WithAlpha(a)));
+        rt.FillRoundedRectangle(ref bodyRR, r.Brush(theme.Tint.WithAlpha(theme.TintOpacity * a)));
+        var noise = r.NoiseBrush();
+        noise.Opacity = a;
+        rt.FillRoundedRectangle(ref bodyRR, noise);
+        var focusStroke = _dropIndex >= 0 ? theme.Accent : theme.Stroke.WithAlpha(theme.Stroke.A * MathF.Max(a, 0.5f));
         rt.DrawRoundedRectangle(Rounded(Inflate(body, -0.5f), rad - 0.5f), r.Brush(focusStroke), _dropIndex >= 0 ? 2f : 1f);
 
         DrawTitle(rt, r, theme, body);
@@ -229,6 +238,45 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
 
     private static readonly string? s_dumpDir = Environment.GetEnvironmentVariable("OPENFENCES_DUMP");
 
+    /// <summary>
+    /// Background opacity from the fence's transparency. Hovering a very transparent fence reveals it
+    /// a little so its edges can be found. If Explorer forced icons to be parked *beneath* fences,
+    /// fences stay opaque, otherwise the parked icons would show through.
+    /// </summary>
+    private float BackgroundOpacity
+    {
+        get
+        {
+            if (_mgr.ParksBeneathFences) return 1f;
+            float a = Math.Max(0.02f, 1f - FenceModel.ClampTransparency(Model.Transparency) / 100f);
+            return _hoverInside || _dropIndex >= 0 || _drag is DragMode.Moving or DragMode.Resizing ? MathF.Max(a, 0.35f) : a;
+        }
+    }
+
+    /// <summary>Over a mostly transparent fence, text uses the desktop's own style (white + shadow).</summary>
+    private bool DesktopStyleText => BackgroundOpacity < 0.5f;
+
+    private Color4 TextColor(Theme theme) => DesktopStyleText ? new Color4(1, 1, 1, 1) : theme.Text;
+
+    private void DrawTextStyled(ID2D1RenderTarget rt, Renderer r, string text, Vortice.DirectWrite.IDWriteTextFormat fmt, Rect rect, Color4 color)
+    {
+        if (DesktopStyleText)
+        {
+            float o = MathF.Max(1f, S);
+            rt.DrawText(text, fmt, new Rect(rect.X + o, rect.Y + o, rect.Width, rect.Height), r.Brush(new Color4(0, 0, 0, 0.7f)));
+        }
+        rt.DrawText(text, fmt, rect, r.Brush(color));
+    }
+
+    public void SetTransparency(int percent)
+    {
+        int v = FenceModel.ClampTransparency(percent);
+        if (v == Model.Transparency) return;
+        Model.Transparency = v;
+        _mgr.ScheduleSave();
+        Render();
+    }
+
     private void DrawTitle(ID2D1RenderTarget rt, Renderer r, Theme theme, RawRectF body)
     {
         float s = S;
@@ -236,7 +284,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         float btn = 28 * s;
         float right = body.Right - 4 * s - (showButtons ? 2 * btn : 0);
         var titleRect = new Rect(body.Left + 12 * s, body.Top, MathF.Max(0, right - body.Left - 12 * s), TitleH);
-        rt.DrawText(Model.Title, r.Format(TextKind.Title, 13 * s), titleRect, r.Brush(theme.Text));
+        DrawTextStyled(rt, r, Model.Title, r.Format(TextKind.Title, 13 * s), titleRect, TextColor(theme));
 
         if (showButtons)
         {
@@ -270,14 +318,14 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         var items = Items;
         var grid = Grid;
         float ox = body.Left + Pad, oy = body.Top + ContentTop + Pad * 0.5f - _scroll;
-        int icon = IconPx;
+        int icon = IconPx, drawn = 0;
 
         if (items.Count == 0)
         {
             float th = 18 * s, ty = clip.Top + MathF.Max(8 * s, (clip.Bottom - clip.Top - th) / 2);
-            rt.DrawText(_dropIndex >= 0 ? "Drop to add" : "Drag desktop icons here",
+            DrawTextStyled(rt, r, _dropIndex >= 0 ? "Drop to add" : "Drag desktop icons here",
                 r.Format(TextKind.Label, 12 * s), new Rect(clip.Left, ty, clip.Right - clip.Left, th),
-                r.Brush(theme.TextSecondary));
+                DesktopStyleText ? new Color4(1, 1, 1, 0.85f) : theme.TextSecondary);
         }
 
         for (int i = 0; i < items.Count; i++)
@@ -287,6 +335,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
             if (cy + cell.H < clip.Top || cy > clip.Bottom) continue; // culled
 
             var item = items[i];
+            drawn++;
             bool sel = _selected.Contains(item.ParsingName);
             if (sel || i == _hoverItem)
             {
@@ -308,8 +357,10 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
             }
 
             var labelRect = new Rect(cx + 3 * s, iy + icon + 4 * s, cell.W - 6 * s, LabelPx * 2.7f);
-            rt.DrawText(item.DisplayName, r.Format(TextKind.Label, LabelPx), labelRect, r.Brush(theme.Text));
+            DrawTextStyled(rt, r, item.DisplayName, r.Format(TextKind.Label, LabelPx), labelRect, TextColor(theme));
         }
+
+        LastDrawnItems = drawn;
 
         if (_dropIndex >= 0 && items.Count > 0)
         {
@@ -411,7 +462,10 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
             case Native.WM_LBUTTONDBLCLK: OnDoubleClick(l); return 0;
             case Native.WM_RBUTTONUP: OnRightUp(l); return 0;
             case Native.WM_MOUSEWHEEL:
-                ScrollBy(-Native.HiWord(w) / 120f * CellH * 0.75f);
+                if (((int)w & Native.MK_CONTROL) != 0)
+                    SetTransparency(Model.Transparency - Native.HiWord(w) / 120 * 5); // Ctrl+wheel: up = more opaque
+                else
+                    ScrollBy(-Native.HiWord(w) / 120f * CellH * 0.75f);
                 return 0;
             case Native.WM_MOUSELEAVE:
                 _hoverInside = false; _hoverItem = -1; _hoverZone = Zone.None;
@@ -715,8 +769,19 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         Native.AppendMenuW(sizes, cur == 64 ? Native.MF_CHECKED : 0, 123, "Large");
         Native.AppendMenuW(sizes, cur == 96 ? Native.MF_CHECKED : 0, 124, "Extra large");
 
+        nint transp = Native.CreatePopupMenu();
+        int[] levels = [0, 20, 40, 60, 80, 100];
+        int nearest = levels.MinBy(v => Math.Abs(v - Model.Transparency));
+        for (int i = 0; i < levels.Length; i++)
+            Native.AppendMenuW(transp, levels[i] == nearest ? Native.MF_CHECKED : 0, (nuint)(130 + i),
+                levels[i] switch { 0 => "Solid", 100 => "Fully transparent", _ => $"{levels[i]} %" });
+        Native.AppendMenuW(transp, Native.MF_SEPARATOR, 0, null);
+        Native.AppendMenuW(transp, 0, 139, "Apply to all fences");
+        Native.AppendMenuW(transp, Native.MF_GRAYED, 0, $"Ctrl + mouse wheel to fine-tune ({Model.Transparency} %)");
+
         Native.AppendMenuW(m, 0, 101, "Rename fence");
         Native.AppendMenuW(m, 0, 102, IsRolledUp ? "Expand" : "Roll up");
+        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)transp, "Transparency");
         Native.AppendMenuW(m, Native.MF_POPUP, (nuint)sizes, "Icon size");
         Native.AppendMenuW(m, 0, 103, "Sort by name");
         Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
@@ -733,6 +798,12 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
             case 103: _mgr.SortByName(this); break;
             case 104: _mgr.CreateFenceNear(this); break;
             case 105: _mgr.RemoveFence(this); break;
+            case >= 130 and <= 135:
+                SetTransparency(levels[cmd - 130]);
+                break;
+            case 139:
+                _mgr.ApplyTransparencyToAll(Model.Transparency);
+                break;
             case >= 120 and <= 124:
                 Model.IconSize = cmd switch { 121 => 32, 122 => 48, 123 => 64, 124 => 96, _ => 0 };
                 _mgr.ScheduleSave();
@@ -810,14 +881,14 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         if (Model.RolledUp) Peek(true);
         _dropIndex = DropIndexAt(pt);
         Render();
-        return _dropKind == DropKind.External ? _mgr.ExternalDragEnter(dataObject, keyState, pt, allowed) : DropEffect.Move & allowed;
+        return _dropKind == DropKind.External ? _mgr.ExternalDragEnter(dataObject, keyState, pt, allowed) : DropEffects.ForAdoption(allowed);
     }
 
     uint IDropHandler.DragOver(uint keyState, POINT pt, uint allowed)
     {
         int idx = DropIndexAt(pt);
         if (idx != _dropIndex) { _dropIndex = idx; Render(); }
-        return _dropKind == DropKind.External ? _mgr.ExternalDragOver(keyState, pt, allowed) : DropEffect.Move & allowed;
+        return _dropKind == DropKind.External ? _mgr.ExternalDragOver(keyState, pt, allowed) : DropEffects.ForAdoption(allowed);
     }
 
     void IDropHandler.DragLeave()

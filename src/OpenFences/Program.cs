@@ -8,7 +8,12 @@ internal static class Program
     private static int Main(string[] args)
     {
         // --diagnose is read-only, so it may run next to a live instance.
-        if (args.Contains("--diagnose")) return AppHost.Run(args);
+        // These modes never park icons, change Explorer settings or save the layout, so they may run
+        // next to a live instance.
+        if (args.Contains("--diagnose") || args.Contains("--bench") || args.Contains("--update-now")
+            || (args.Length > 0 && args[0] == "--probe-drop"))
+            return AppHost.Run(args);
+        Updater.CompleteUpdate(args); // no-op unless started by the updater
         using var single = new Mutex(true, @"Local\OpenFences.SingleInstance", out bool first);
         if (!first) return 0;
         return AppHost.Run(args);

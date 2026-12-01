@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-01
+
+### Fixed
+- **Special folders could not be dragged into a fence.** Recycle Bin, This PC, Network, Control
+  Panel and your user folder were refused. The shell only allows *linking* these (the user folder
+  also allows copying), and the fence only accepted *moving*. Fences now accept whatever effect
+  the source allows.
+- **Items dragged in from other folders or apps sometimes landed on the desktop instead of in the
+  fence.** Examples were choosing "Keep both" on a name clash, shortcuts created for special
+  folders, zip/mail/browser sources that don't report file names, and replacing an existing desktop
+  file. The fence now adopts whatever actually arrives on the desktop after the drop, instead of
+  guessing the file name.
+- **Icons with straight (non-premultiplied) alpha were drawn with coloured fringes.** Icons are now
+  normalised to premultiplied alpha.
+
+### Added
+- **Per-fence transparency.** Choose it from the fence menu (⋯ → Transparency: Solid / 20–80 % /
+  Fully transparent, or *Apply to all fences*), or fine-tune with **Ctrl + mouse wheel** over a
+  fence.
+  - Above about 50 %, labels switch to the desktop's own style (white with a shadow) so they stay
+    readable on any wallpaper.
+  - Hovering a very transparent fence reveals its outline.
+- **Check for updates.** From the tray, or automatically at most once a day (can be turned off in
+  the tray). When an update is found, a notification offers three choices:
+  - *install*: download the release, **verify its SHA-256**, replace the exe and restart with your
+    fences intact
+  - *skip this version*
+  - *remind me later*
+  
+  The check contacts `api.github.com` with a generic `OpenFences/<version>` user agent and sends
+  no personal data.
+- **Diagnostics.**
+  - `--probe-drop <paths>` reports the shell's drag & drop negotiation for any file, read-only.
+  - `OPENFENCES_DATA_DIR` redirects the layout, log and reports, for isolated test runs.
+
 ## [0.1.0] - 2026-12-01
 
 First public preview.
@@ -50,4 +85,5 @@ First public preview.
 - After Explorer restarts, fences reattach automatically, but this path has had less real-world
   testing than the others.
 
+[0.1.1]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.1
 [0.1.0]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.0

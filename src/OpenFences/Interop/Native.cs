@@ -275,6 +275,19 @@ public static unsafe partial class Native
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool TranslateMessage(MSG* msg);
     [LibraryImport("user32.dll")] public static partial nint DispatchMessageW(MSG* msg);
     [LibraryImport("user32.dll")] public static partial void PostQuitMessage(int code);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool PeekMessageW(MSG* msg, nint hwnd, uint min, uint max, uint remove);
+
+    /// <summary>Waits while still pumping messages, so cross-apartment COM callbacks into this STA can run.</summary>
+    public static void PumpFor(int milliseconds)
+    {
+        long end = Environment.TickCount64 + milliseconds;
+        MSG m;
+        while (Environment.TickCount64 < end)
+        {
+            while (PeekMessageW(&m, 0, 0, 0, 1 /*PM_REMOVE*/)) { TranslateMessage(&m); DispatchMessageW(&m); }
+            Thread.Sleep(10);
+        }
+    }
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool PostMessageW(nint hwnd, uint msg, nint w, nint l);
     [LibraryImport("user32.dll")] public static partial nint SendMessageW(nint hwnd, uint msg, nint w, nint l);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetWindowPos(nint hwnd, nint after, int x, int y, int cx, int cy, uint flags);
@@ -337,6 +350,12 @@ public static unsafe partial class Native
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool AllowSetForegroundWindow(uint pid);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool IsChild(nint parent, nint child);
 
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial int MessageBoxW(nint hwnd, string text, string caption, uint type);
+    public const uint MB_OK = 0x0, MB_YESNOCANCEL = 0x3, MB_ICONINFORMATION = 0x40, MB_ICONWARNING = 0x30, MB_SETFOREGROUND = 0x10000;
+    public const int IDYES = 6, IDNO = 7;
+    public const uint NIF_INFO = 0x10, NIIF_INFO = 0x1, NIIF_RESPECT_QUIET_TIME = 0x80, NIN_BALLOONUSERCLICK = WM_USER + 5;
+
     [LibraryImport("user32.dll")] public static partial nint LoadImageW(nint inst, nint name, uint type, int cx, int cy, uint flags);
 
     // ---- gdi32 -------------------------------------------------------------------------
@@ -372,6 +391,7 @@ public static unsafe partial class Native
     [LibraryImport("shell32.dll")] public static partial int SHGetNameFromIDList(nint pidl, uint sigdn, out nint name);
     [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)]
     public static partial int SHParseDisplayName(string name, nint pbc, out nint pidl, uint sfgaoIn, out uint sfgaoOut);
+    [LibraryImport("shell32.dll")] public static partial int SHBindToParent(nint pidl, in Guid riid, out nint ppv, out nint pidlLast);
     [LibraryImport("shell32.dll")] public static partial uint ILGetSize(nint pidl);
     [LibraryImport("shell32.dll")] public static partial void ILFree(nint pidl);
     [LibraryImport("shell32.dll")] public static partial nint ILClone(nint pidl);

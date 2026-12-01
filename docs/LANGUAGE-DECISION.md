@@ -76,7 +76,7 @@ latency win. Switching languages could have found neither.**
 | Private bytes under bench (18 icons cached) | 28.6 MB | 21.1 MB |
 | Frame p50 / p99 | 1.14 / 1.5 ms | 1.11 / 1.5 ms |
 | Idle CPU after startup | 0 ms | 0 ms |
-| Binary | 27 MB folder | **6.0 MB single exe** |
+| Binary | 27 MB folder | **6.0 MB single exe** (v0.1.0; 9.1 MB from v0.1.1, which adds the HTTPS/TLS, JSON and zip stacks for the updater) |
 
 For reference, an empty .NET 11 JIT app costs 5.6 MB private, and the managed heap is 2.2 MB.
 A C++ build is *estimated* at 12–18 MB private, since it loads the same Direct2D, DirectWrite,
@@ -89,7 +89,7 @@ the remaining difference is within the uncertainty of the estimate, at most a fe
 
 ### 4. Other costs C++ wins outright
 
-* **Binary size:** the AOT exe is 6.0 MB. A C++ build would be about 1–2 MB.
+* **Binary size:** the AOT exe is 9.1 MB as of v0.1.1 (6.0 MB before the updater). A C++ build would be about 1–2 MB, plus WinHTTP for updates.
 * **COM ergonomics:** with WIL/C++/WinRT you `#include <shobjidl.h>` and get correct vtables for
   free. Here the shell interfaces are hand-declared, with placeholder slots (`ShellCom.cs`).
   An independent reviewer had to verify every slot order. They were all correct, but this is real
@@ -133,7 +133,7 @@ no C++ twin to compare against. Treat it as judgement.
 
 * **The application stays C# / .NET 11, published with NativeAOT.** On every user-perceptible
   axis (frame time, jitter, idle CPU, 58 ms to the first fence), the language contributes ≈0.2 %
-  or less. As shipped, the measured price is a 6 MB rather than about 1–2 MB binary, plus at most a
+  or less. As shipped, the measured price is a 6–9 MB rather than about 1–2 MB binary, plus at most a
   few MB of RAM. In exchange: memory safety in exactly the component whose crash damages the
   user's desktop, plus faster iteration.
 * **Carve-out: anything that runs inside Explorer is C++.** That covers a future shell extension

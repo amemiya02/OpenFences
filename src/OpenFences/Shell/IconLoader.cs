@@ -77,14 +77,34 @@ public sealed class IconLoader : IDisposable
     }
 
     /// <summary>
-    /// Some providers return opaque bitmaps with alpha = 0 everywhere; treat those as opaque.
-    /// Otherwise the factory output is already premultiplied.
+    /// Normalises image-factory output to premultiplied BGRA, which Direct2D and UpdateLayeredWindow
+    /// require. Providers disagree: some return opaque bitmaps with alpha = 0 everywhere (treat as
+    /// opaque), many icons come back with *straight* alpha. Straight alpha is detectable because a
+    /// colour channel exceeds alpha, which is impossible for premultiplied data. Left as-is it
+    /// produces coloured fringes on transparent fences.
     /// </summary>
     internal static void FixAlpha(Span<byte> bgra)
     {
-        bool anyAlpha = false;
-        for (int i = 3; i < bgra.Length; i += 4) if (bgra[i] != 0) { anyAlpha = true; break; }
-        if (!anyAlpha) for (int i = 3; i < bgra.Length; i += 4) bgra[i] = 255;
+        bool anyAlpha = false, straight = false;
+        for (int i = 0; i < bgra.Length; i += 4)
+        {
+            byte a = bgra[i + 3];
+            if (a != 0) anyAlpha = true;
+            if (bgra[i] > a || bgra[i + 1] > a || bgra[i + 2] > a) straight = true;
+        }
+        if (!anyAlpha)
+        {
+            for (int i = 3; i < bgra.Length; i += 4) bgra[i] = 255;
+            return;
+        }
+        if (!straight) return;
+        for (int i = 0; i < bgra.Length; i += 4)
+        {
+            int a = bgra[i + 3];
+            bgra[i] = (byte)((bgra[i] * a + 127) / 255);
+            bgra[i + 1] = (byte)((bgra[i + 1] * a + 127) / 255);
+            bgra[i + 2] = (byte)((bgra[i + 2] * a + 127) / 255);
+        }
     }
 
     public void Dispose() => _queue.CompleteAdding();

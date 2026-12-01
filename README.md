@@ -20,6 +20,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
    It is a single native executable, so no .NET installation is needed.
 3. Optionally, turn on tray icon → **Start with Windows**.
 
+**Updates.** OpenFences checks GitHub Releases at most once a day. Turn this off with tray →
+*Check for updates automatically*, or check by hand with tray → *Check for updates*. Updates are
+downloaded only when you confirm. Each one is verified against the release's SHA-256 checksum
+before the exe is replaced. The check sends only a generic `OpenFences/<version>` user agent to
+`api.github.com`; no personal data is sent.
+
 The build is not code-signed yet, so SmartScreen may warn the first time you run it. Each release
 includes a `.sha256` file you can check with `Get-FileHash`.
 
@@ -36,7 +42,7 @@ dotnet test
 .\src\OpenFences\bin\Release\net11.0-windows10.0.22621.0\OpenFences.exe
 ```
 
-To build the single native executable (about 6 MB, NativeAOT):
+To build the single native executable (about 9 MB, NativeAOT):
 
 ```powershell
 dotnet publish src/OpenFences -c Release -r win-x64 -o publish
@@ -55,6 +61,7 @@ C++" workload from Visual Studio Build Tools.
 | Move / resize | Drag the title bar or empty space, or drag the edges. Snaps to edges and other fences; hold **Alt** to place freely |
 | Roll up | Double-click the title, or the chevron button. Hover a rolled-up fence to peek |
 | Rename | ⋯ → *Rename fence*. **F2** renames the selected item |
+| Transparency | ⋯ → *Transparency*, or **Ctrl + mouse wheel** over a fence |
 | Items | Double-click / **Enter** opens. Right-click shows the Explorer menu. **Del** recycles. **Ctrl+C/X/A**, arrow keys |
 | Exit | Tray → *Exit*. Icons are laid out where the fences were |
 

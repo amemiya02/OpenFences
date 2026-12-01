@@ -267,4 +267,22 @@ public class IconTests
         Assert.Equal(128, withAlpha[3]);
         Assert.Equal(0, withAlpha[7]);
     }
+
+    [Fact]
+    public void Straight_alpha_is_premultiplied()
+    {
+        // White at 50 % alpha in straight form: colour 255 > alpha 128 → must become ~128.
+        var px = new byte[] { 255, 255, 255, 128, 0, 0, 255, 255 };
+        IconLoader.FixAlpha(px);
+        Assert.Equal(new byte[] { 128, 128, 128, 128, 0, 0, 255, 255 }, px);
+    }
+
+    [Fact]
+    public void Already_premultiplied_data_is_untouched()
+    {
+        var px = new byte[] { 60, 60, 60, 128, 10, 20, 30, 40 };
+        var copy = (byte[])px.Clone();
+        IconLoader.FixAlpha(px);
+        Assert.Equal(copy, px);
+    }
 }
