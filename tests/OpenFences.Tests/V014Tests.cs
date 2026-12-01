@@ -232,7 +232,9 @@ public sealed class StoredItemShellOpsTests : IDisposable
     public void Rename_StoredItem_ReturnsTheNewAbsoluteItem()
     {
         var a = File("old.txt");
-        var renamed = ShellOps.Rename(a, "new.txt", 0);
+        // Type the name the way the rename box shows it: without the extension when Explorer hides them.
+        string shown = ShellOps.DisplayName(a)!;
+        var renamed = ShellOps.Rename(a, shown.Replace("old", "new"), 0);
         Assert.NotNull(renamed);
         Assert.Equal(Path.Combine(_dir, "new.txt"), ShellOps.ParsingName(renamed!), ignoreCase: true);
         Assert.True(System.IO.File.Exists(Path.Combine(_dir, "new.txt")));
