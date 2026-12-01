@@ -1,0 +1,143 @@
+# OpenFences — Architecture
+
+OpenFences groups desktop icons into translucent, Fluent-styled "fences" on Windows 10/11.
+This document records the decisions that shape the code and the invariants it must keep.
+
+## 1. Stack decision
+
+| Option | Verdict |
+|---|---|
+| **C# 15 / .NET 11, raw Win32 + Direct2D, NativeAOT-ready** | **Chosen.** |
+| WinUI 3 / Windows App SDK | Rejected. Each fence would be a top-level XAML island (≈60–100 MB working set, slow cold start), can't be a child of Explorer's desktop view, and DWM system backdrops fall back to a flat colour whenever the window is inactive, which a desktop fence always is. |
+| WPF | Rejected. Airspace issues with layered child windows, no AOT, and a heavier runtime for what is a handful of quads and text. |
+| C++/WinRT + Direct2D | Equivalent at runtime, but slower to evolve and harder for contributors. NativeAOT gives C# the same deployment story (one native exe, no runtime) with source-generated interop. |
+
+The full, measured C# vs C++ comparison is in [LANGUAGE-DECISION.md](LANGUAGE-DECISION.md).
+
+The UI is roughly 30 rounded rectangles, some text and some bitmaps per fence, so a retained-mode
+framework adds cost without adding anything. Everything is drawn with Direct2D/DirectWrite.
+P/Invoke uses `[LibraryImport]` and COM uses `[GeneratedComInterface]`/`[GeneratedComClass]`, so
+the build has no runtime marshalling stubs and `IsAotCompatible` reports **zero warnings**.
+
+## 2. How fences live on the desktop
+
+```
+Progman / WorkerW
+└── SHELLDLL_DefView                 ← Explorer's desktop view
+    ├── SysListView32 (FolderView)   ← the real desktop icons
+    ├── OpenFences fence  (WS_CHILD | WS_EX_LAYERED)   ← ours, above the icons
+    └── OpenFences fence
+```
+
+* Fences are **child windows of `SHELLDLL_DefView`**: they belong to the desktop, survive Win+D,
+  never float above applications, and follow the view if Explorer re-parents it (the legacy
+  WorkerW layout or a wallpaper engine).
+* Each fence is a **per-pixel-alpha layered child** (Win8+ feature, enabled by the manifest's
+  Win10 `supportedOS`). Direct2D renders into a premultiplied DIB that `UpdateLayeredWindow`
+  presents. Antialiased corners and the soft shadow are therefore real transparency.
+* The render target uses **software rasterisation by default**. It measured 2× faster p50,
+  14× better p99, about 3× less memory and zero idle CPU compared with a GPU target, which pays a
+  GPU→CPU readback every frame. Set `OPENFENCES_RENDER=hardware` to compare.
+* **One `ID2D1DCRenderTarget` is shared by every fence.** Fences render one after another on the UI
+  thread by rebinding the target to their own DIB, so icon bitmaps, the wallpaper backdrop, brushes
+  and text formats exist once in total, not once per fence.
+
+### Acrylic without DWM
+
+Layered child windows get no DWM blur, and the system backdrop for an inactive window is flat
+anyway. `WallpaperComposer` reproduces what Explorer paints: wallpaper per monitor via
+`IDesktopWallpaper`, Fill/Fit/Stretch/Center/Tile/Span, and the background colour. It builds this
+at ¼ resolution, applies a 3-pass box blur (≈ Gaussian), and runs once per wallpaper change in
+about 80 ms on a background thread. Each fence paints that image through a screen-aligned bitmap
+brush, then adds tint, luminosity noise and a hairline stroke: the Fluent acrylic recipe.
+**The result is opaque**, which is what makes icon parking (below) safe even in the fallback mode.
+
+## 3. Icon parking — the core mechanism
+
+A fenced icon must vanish from the desktop yet remain a real desktop item, so that Explorer
+keeps owning the file, its position, shell extensions and so on. OpenFences never moves, copies
+or hides files. It talks to Explorer's live view through the documented route:
+
+```
+IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowser)
+  → IShellBrowser.QueryActiveShellView → IFolderView2
+```
+
+* `SelectAndPositionItems(SVSI_POSITIONITEM)` moves the real icon **off-screen** (verified on
+  Windows 11 26200: Explorer keeps it at e.g. (5920, 5080)). Every move is **read back**. If
+  Explorer ever clamps the position, the manager switches to parking icons *beneath* the opaque fence.
+* Auto-arrange and snap-to-grid are switched off while icons are parked, because both would pull
+  parked icons back into view. The original flags are persisted *before* the change
+  (`LayoutDocument.OriginalFolderFlags`) and restored on exit.
+* All IFolderView calls run on a **dedicated STA thread** (`DesktopBridge`). Every call is a
+  cross-process round-trip into Explorer, and a busy Explorer must never stall rendering or input.
+  The view is re-acquired automatically after Explorer restarts.
+* PIDL identity: desktop children are root-level items, so a desktop-relative child PIDL is also
+  a valid absolute PIDL. One byte-copied `Pidl` value is shared by Explorer's view, the in-process
+  `IShellFolder`, `ShellExecuteEx`, the image factory and the context menu. Fence membership
+  is persisted by **desktop-absolute parsing name** (`C:\Users\…\Desktop\x.lnk`,
+  `::{645FF040-…}` for the Recycle Bin), which survives reboots and covers both the user's and
+  the public desktop.
+
+### Invariants (do not break)
+
+1. **No OpenFences process means a normal desktop.** On exit, every fenced icon is laid out
+   where its fence was, and Explorer's folder flags are restored. Fence windows are destroyed
+   *before* the shutdown blocks on Explorer, so there is no cross-process wait cycle.
+2. **Never hand `DROPEFFECT_MOVE` back to Explorer for an adopted icon.** As drag source, Explorer
+   would treat it as an unoptimised move and delete the originals. `Drop` reports `DROPEFFECT_NONE`.
+3. **Dragging out of a fence onto the bare desktop cancels the OLE drop** (`FenceDropSource`) and
+   repositions the icon itself. Letting Explorer's desktop drop target handle it could move a
+   Public-Desktop shortcut into the user's Desktop (a UAC prompt) or create "- Copy" duplicates.
+4. Deleted items are **not** removed from their fence. Apps that save via delete+rename would
+   otherwise lose fence membership. Missing items are simply not drawn.
+5. Never let an exception unwind through `WndProc`. It runs on a thread whose input queue is
+   attached to Explorer's.
+
+## 4. Threads
+
+| Thread | Apartment | Work |
+|---|---|---|
+| UI | STA (OLE) | message loop, all windows, D2D rendering, in-proc shell calls, drag & drop |
+| `DesktopBridge` | STA | every IFolderView2 call (cross-process into Explorer) |
+| `IconLoader` | STA, below-normal priority | `IShellItemImageFactory` (thumbnails can be slow). LIFO queue, so visible icons load first |
+| `Wallpaper` | STA, below-normal priority | `IDesktopWallpaper` + WIC decode + blur |
+
+Async results come back to the UI thread through `Win32SyncContext`, a `SynchronizationContext`
+that posts to the host window, so UI code uses plain `await`.
+
+## 5. Performance budget
+
+* **Idle: 0 % CPU, no timers.** Rendering happens only on change. The animation timer runs only
+  while a scroll or roll-up animation is moving, and stops as soon as it settles.
+* Rendering cost scales with *visible* items: off-screen cells are culled before any draw call.
+* Saves are debounced (600 ms) and atomic (temp file + replace). Refreshes are debounced
+  (200 ms) and coalesced.
+* Shell change notifications (`SHChangeNotifyRegister`) replace polling.
+
+## 6. Where OpenFences already goes beyond Fences
+
+* **Hover-peek**: rest the cursor on a rolled-up fence and it expands, then collapses when the
+  cursor leaves. Drag-over expands it too, so you can drop into a rolled-up fence.
+* **Magnetic layout**: fences snap to work-area edges and dock beside each other with a consistent
+  gap. Hold Alt to place freely.
+* **Topology-aware placement**: fences remember their monitor and anchored edges. Docking,
+  undocking or changing DPI keeps a right-hugging fence on the right, scaled correctly.
+* **Graceful degradation**: quitting leaves the icons arranged as the fences were, instead of
+  hiding them or piling them up.
+* **Native everything**: the real Explorer context menu (including IContextMenu3 submenus),
+  recycle-bin delete with undo, shell rename, cut/copy, thumbnails, keyboard navigation.
+* **Read-only self-check**: `OpenFences.exe --diagnose`.
+
+## 7. Roadmap (next slices)
+
+1. Draw a new fence by right-dragging on the desktop. Needs a `WH_MOUSE_LL` hook on its own
+   thread; the hit test against cached icon rects keeps the hook callback O(1).
+2. Double-click the desktop to hide or show all icons (same hook).
+3. Rules: auto-sort new desktop items into fences by type, name pattern or date.
+4. Folder portals: a fence that mirrors any folder (`IShellFolder` enumeration + change notify).
+5. Desktop pages: swipe between whole fence layouts.
+6. Per-fence appearance: tint, opacity, title alignment. Settings window.
+7. DirectComposition presenter to replace `UpdateLayeredWindow` copies, for 120 Hz animation.
+8. Installer (MSIX), code signing, and win-arm64 builds. Autostart and NativeAOT release builds
+   in CI shipped in 0.1.0.

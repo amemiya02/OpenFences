@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      - name: Test
+        run: dotnet test OpenFences.slnx -c Release
+
+      - name: Check tag matches project version
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'.TrimStart('v')
+          $ver = ([xml](Get-Content src/OpenFences/OpenFences.csproj)).Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1
+          if ($tag -ne $ver) { throw "Tag v$tag does not match <Version>$ver</Version>" }
+
+      - name: NativeAOT publish
+        run: dotnet publish src/OpenFences/OpenFences.csproj -c Release -r win-x64 -o publish -p:TreatWarningsAsErrors=true
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "OpenFences-${{ github.ref_name }}-win-x64"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item publish/OpenFences.exe, README.md, LICENSE, CHANGELOG.md $name
+          Compress-Archive -Path "$name/*" -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name.zip" | Set-Content "$name.zip.sha256" -NoNewline
+          "ASSET=$name.zip" >> $env:GITHUB_ENV
+
+      - name: Extract release notes from CHANGELOG
+        shell: pwsh
+        run: |
+          $ver = '${{ github.ref_name }}'.TrimStart('v')
+          $text = Get-Content CHANGELOG.md -Raw
+          $m = [regex]::Match($text, "(?ms)^## \[$([regex]::Escape($ver))\][^\n]*\n(.*?)(?=^## \[|^\[)")
+          if (-not $m.Success) { throw "No CHANGELOG section for $ver" }
+          $m.Groups[1].Value.Trim() | Set-Content notes.md
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" "${{ env.ASSET }}" "${{ env.ASSET }}.sha256" --title "OpenFences ${{ github.ref_name }}" --notes-file notes.md

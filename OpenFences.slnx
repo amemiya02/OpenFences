@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/OpenFences/OpenFences.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/OpenFences.Tests/OpenFences.Tests.csproj" />
+  </Folder>
+</Solution>
