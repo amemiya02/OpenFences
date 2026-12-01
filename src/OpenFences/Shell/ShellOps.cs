@@ -55,6 +55,24 @@ internal static unsafe class ShellOps
         return ComHelper.TryWrap<IContextMenu>(hr, p);
     }
 
+    /// <summary>The IDataObject Explorer would hand out when dragging <paramref name="path"/> (AddRef'd), or 0.</summary>
+    public static nint DataObjectForPath(string path)
+    {
+        if (Native.SHParseDisplayName(path, 0, out nint abs, 0, out _) < 0) return 0;
+        try
+        {
+            if (Native.SHBindToParent(abs, typeof(IShellFolder).GUID, out nint pFolder, out nint child) < 0) return 0;
+            var folder = ComHelper.Wrap<IShellFolder>(pFolder);
+            try
+            {
+                var iid = new Guid("0000010E-0000-0000-C000-000000000046");
+                return folder.GetUIObjectOf(0, 1, &child, iid, 0, out nint p) >= 0 ? p : 0;
+            }
+            finally { ComHelper.Dispose(folder); }
+        }
+        finally { Native.CoTaskMemFree(abs); }
+    }
+
     /// <summary>Returns an AddRef'd IDataObject for drag &amp; drop / clipboard.</summary>
     public static nint GetDataObject(IReadOnlyList<Pidl> pidls, nint hwnd)
     {

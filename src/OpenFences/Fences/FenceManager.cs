@@ -80,6 +80,40 @@ internal sealed unsafe class FenceManager : IDisposable
             Native.SetTimer(_host, TimerAudit, AuditIntervalMs, 0);
             HookDesktopChanges();
         }
+        if (Environment.GetEnvironmentVariable("OPENFENCES_TEST_DROP") is { Length: > 0 } testPath)
+            _ = SelfTestDropAsync(testPath);
+    }
+
+    /// <summary>
+    /// Integration test hook (OPENFENCES_TEST_DROP=&lt;path&gt;): drops a real shell data object onto
+    /// the last fence through the very same IDropHandler path a mouse drop uses, then logs what the
+    /// fence adopted. Lets the drop → shell move → adoption chain be verified end to end.
+    /// </summary>
+    private async Task SelfTestDropAsync(string path)
+    {
+        await Task.Delay(1500);
+        var f = _fences[^1];
+        nint data = ShellOps.DataObjectForPath(path);
+        if (data == 0) { Log.Error($"SELFTEST: no data object for {path}"); return; }
+        // Without a real DoDragDrop the shell never starts its asynchronous move; run it synchronously.
+        // The drop target still reports DROPEFFECT_NONE for the optimized move, exactly like a real drag.
+        if (Marshal.QueryInterface(data, typeof(IDataObjectAsyncCapability).GUID, out nint pAsync) >= 0)
+        {
+            var asyncCap = ComHelper.Wrap<IDataObjectAsyncCapability>(pAsync);
+            asyncCap.SetAsyncMode(0);
+            ComHelper.Dispose(asyncCap);
+        }
+        IDropHandler h = f;
+        var pt = new POINT(f.Body.CenterX, f.Body.CenterY);
+        const uint all = DropEffect.Copy | DropEffect.Move | DropEffect.Link;
+        uint e1 = h.DragEnter(data, 0, pt, all), e2 = h.DragOver(0, pt, all), e3 = h.Drop(data, 0, pt, all);
+        Marshal.Release(data);
+        Log.Info($"SELFTEST drop onto '{f.Model.Title}': DragEnter={e1} DragOver={e2} Drop={e3}");
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < 15_000 && f.Model.Items.Count == 0) await Task.Delay(100);
+        await Task.Delay(1500); // let parking finish
+        Log.Info($"SELFTEST after {sw.ElapsedMilliseconds} ms: fence items = [{string.Join(" | ", f.Model.Items)}], " +
+                 $"positions = [{string.Join(" | ", ItemsOf(f.Model).Select(i => $"{Path.GetFileName(i.ParsingName)}@{i.Position}"))}]");
     }
 
     private static FenceModel DefaultFence()
@@ -153,6 +187,9 @@ internal sealed unsafe class FenceManager : IDisposable
                     if (arrived.Count > 0 && _fences.Contains(a.Fence)) AdoptCore(arrived, a.Fence, a.Index);
                     if (a.Matcher.IsDone(now)) _arrivals.Remove(a);
                 }
+                // Shell moves/copies complete asynchronously, and file-change notifications can be
+                // unreliable: keep looking while a drop is still expecting items.
+                if (_arrivals.Count > 0) Native.SetTimer(_host, TimerRefresh, 500, 0);
 
                 foreach (var f in _fences) f.OnItemsChanged();
                 RecoverOrphans(snap.Items);
@@ -743,13 +780,15 @@ internal sealed unsafe class FenceManager : IDisposable
         var names = ShellOps.NamesFromDataObject(data);
         var before = _index.Keys.ToList();
         uint eff = _extDrop.Drop(data, keys, pt, allowed);
-        if (eff != DropEffect.None)
-        {
-            var expected = _extDrop.ExpectedDesktopNames(names).ToList();
-            _arrivals.Add((new ArrivalMatcher(before, expected, names.Count > 0 ? names.Count : null,
-                Environment.TickCount64), fence, index));
-            RequestRefresh();
-        }
+        // Do NOT gate on the returned effect: for an optimized move (same drive, the usual case when
+        // dragging from an Explorer folder) the shell performs the move itself, asynchronously, and
+        // reports DROPEFFECT_NONE so the source won't delete anything. Watching for arrivals is
+        // always safe: only items that actually appear on the desktop, at most as many as were
+        // dropped, within the time window, are adopted.
+        var expected = _extDrop.ExpectedDesktopNames(names).ToList();
+        _arrivals.Add((new ArrivalMatcher(before, expected, names.Count > 0 ? names.Count : null,
+            Environment.TickCount64), fence, index));
+        RequestRefresh();
         return eff;
     }
 

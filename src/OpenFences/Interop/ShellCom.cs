@@ -162,6 +162,13 @@ internal unsafe partial interface IDesktopWallpaper
     [PreserveSig] int GetPosition(out int position);
 }
 
+[GeneratedComInterface, Guid("3D8B0590-F691-11D2-8EA9-006097DF5BD4")]
+internal partial interface IDataObjectAsyncCapability
+{
+    [PreserveSig] int SetAsyncMode(int fDoOpAsync);
+    [PreserveSig] int GetAsyncMode(out int pfIsOpAsync);
+}
+
 internal static class ShellGuids
 {
     public static readonly Guid CLSID_ShellWindows = new("9BA05972-F6A8-11CF-A442-00A0C90A8F39");

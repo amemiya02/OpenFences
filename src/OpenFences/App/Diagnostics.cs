@@ -49,7 +49,9 @@ internal static class Diagnostics
                     var before = bridge.SnapshotAsync().GetAwaiter().GetResult().Items.Select(i => i.ParsingName).ToList();
                     sb.Append($"  before-snapshot already lists the expected name: {before.Contains(fwd.ExpectedDesktopNames(names).FirstOrDefault() ?? "", StringComparer.OrdinalIgnoreCase)}\n");
                     var matcher = new Core.ArrivalMatcher(before, fwd.ExpectedDesktopNames(names), names.Count > 0 ? names.Count : null, Environment.TickCount64, timeoutMs: 15_000);
-                    uint done = fwd.Drop(data, 0, new Interop.POINT(101, 101), Shell.DropEffect.Copy);
+                    // Allow what Explorer allows when dragging from a folder (copy|move|link): on the
+                    // same volume the shell performs an *optimized move*.
+                    uint done = fwd.Drop(data, 0, new Interop.POINT(101, 101), Shell.DropEffect.Copy | Shell.DropEffect.Move | Shell.DropEffect.Link);
                     sb.Append($"  Drop effect={done}\n");
                     List<string> adopted = [];
                     string firstExpected = fwd.ExpectedDesktopNames(names).FirstOrDefault() ?? "";
