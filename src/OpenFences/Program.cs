@@ -15,7 +15,8 @@ internal static class Program
             return AppHost.Run(args);
         Updater.CompleteUpdate(args); // no-op unless started by the updater
         using var single = new Mutex(true, @"Local\OpenFences.SingleInstance", out bool first);
-        if (!first) return 0;
+        if (!first) return 0; // a running instance owns the storage folder
+        if (args.Contains("--restore-storage")) return Fences.FenceManager.RestoreStorageOffline();
         return AppHost.Run(args);
     }
 }

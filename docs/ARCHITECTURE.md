@@ -52,11 +52,56 @@ about 80 ms on a background thread. Each fence paints that image through a scree
 brush, then adds tint, luminosity noise and a hairline stroke: the Fluent acrylic recipe.
 **The result is opaque**, which is what makes icon parking (below) safe even in the fallback mode.
 
-## 3. Icon parking — the core mechanism
+## 3. Keeping fenced items off the desktop
 
-A fenced icon must vanish from the desktop yet remain a real desktop item, so that Explorer
-keeps owning the file, its position, shell extensions and so on. OpenFences never moves, copies
-or hides files. It talks to Explorer's live view through the documented route:
+### 3.1 Storage folder (primary, since 0.1.4)
+
+Explorer's desktop shows every item in the Desktop folder. Any icon that is only *positioned*
+off-screen is pulled back into view by a refresh or by auto-arrange, before anything outside
+Explorer can react. Parking therefore can't reach zero flashes (v0.1.3 measured 126–229 ms).
+Since 0.1.4, a fenced **file** leaves the Desktop folder instead.
+
+* `DesktopStorage.MoveIn` uses `MoveFileExW` **without** `MOVEFILE_COPY_ALLOWED`, so it is a
+  rename on one volume and never a copy. The storage folder is `%USERPROFILE%\OpenFences Storage`,
+  visible so users can find their files. When that is on another volume than the Desktop, or the
+  Desktop is OneDrive-synced, it is a Hidden+System `Desktop\.OpenFences` instead.
+* An explicit `SHChangeNotify` (DELETE + CREATE, `SHCNF_FLUSHNOWAIT`) tells Explorer. File-system
+  notifications are not reliable on every machine (measured); explicit ones are.
+* **Identity follows the file.** A fence entry is the desktop path while the item is on the
+  desktop, and the storage path while it is stored. A new desktop file that shares a name with a
+  stored one is therefore never mistaken for it.
+* Never overwrite: a name clash in either direction picks `name (2).ext`.
+* Exit moves everything back, rewrites fence entries to desktop paths, then lays the icons out
+  where the fence was. On log-off with *Start with Windows* enabled (Run key, this exe,
+  StartupApproved not disabled, and not a Restart Manager `ENDSESSION_CLOSEAPP`), items stay
+  stored, so there is no flash at the next sign-in.
+* A file open in another program can't be renamed. Membership only changes for items that
+  really moved, so nothing is ever left stored without a fence entry. At log-off a stuck file is
+  retried on `WM_ENDSESSION`; if it is still stuck, a `RunOnce` entry runs `--restore-storage` at
+  the next sign-in.
+* Startup reconciles storage. An unclaimed file whose desktop-path entry still exists (a crash
+  between the move and the save) is re-attached to that entry. Anything else unclaimed goes back
+  to the desktop. Names claimed by any fence entry are never reused for a new item.
+* All storage moves and their fence-entry updates run under one lock, which they share with
+  `EmergencyRestore`, so a crash on another thread can't interleave with them. The layout is saved
+  right after every move.
+* The fence resolves stored items itself (`SHParseDisplayName` on the storage path). Shell
+  operations on them (context menu, drag data object, rename) bind the item's parent folder
+  (`ShellOps.WithFolder`), because a stored item is not a child of the desktop root.
+* External drops are forwarded to the **storage folder's** own drop target
+  (`IShellFolder.CreateViewObject(IID_IDropTarget)`), so dropped items never touch the desktop.
+* A shortcut (`.lnk`/`.url`) that appears on the desktop with the name of a stored, fenced
+  shortcut replaces it (the old one is recycled). Installers recreate shortcuts on every update.
+* Measured with `storetest.ps1` on Windows 11 26200: across three refreshes (F5) the fenced file
+  appeared 0 times, polling the list-view item count continuously. A forced kill left the file in
+  storage, and the next start resumed it. A drop from a folder landed in storage without ever
+  appearing on the desktop.
+
+### 3.2 Icon parking (fallback)
+
+Items that can't be moved are parked off-screen: Public Desktop shortcuts (admin rights
+needed), virtual items such as This PC or the Recycle Bin, and files in use (retried by the
+audit). Parking talks to Explorer's live view through the documented route:
 
 ```
 IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowser)
@@ -98,8 +143,11 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
 
 ### Invariants (do not break)
 
-1. **No OpenFences process means a normal desktop.** On exit, every fenced icon is laid out
-   where its fence was, and Explorer's folder flags are restored. Fence windows are destroyed
+1. **No OpenFences process means a normal desktop.** On exit, stored files are moved back,
+   every fenced icon is laid out where its fence was, and Explorer's folder flags are restored.
+   The one exception is log-off with *Start with Windows* on, where files stay stored until the
+   next start. Folder flags are only changed while something is parked, and are restored as
+   soon as nothing is. Fence windows are destroyed
    *before* the shutdown blocks on Explorer, so there is no cross-process wait cycle.
 2. **Never hand `DROPEFFECT_MOVE` back to Explorer for an adopted icon.** As drag source, Explorer
    would treat it as an unoptimised move and delete the originals. `Drop` reports `DROPEFFECT_NONE`.
@@ -107,7 +155,7 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
    repositions the icon itself. Letting Explorer's desktop drop target handle it could move a
    Public-Desktop shortcut into the user's Desktop (a UAC prompt) or create "- Copy" duplicates.
 4. **Accept whatever drop effect the source allows** for items the fence re-files itself. Special
-   shell folders only allow LINK. External drops are forwarded to the desktop folder's own drop
+   shell folders only allow LINK. External drops are forwarded to the storage folder's own drop
    target, then adopted by what *arrives* (`ArrivalMatcher`), never by a guessed file name.
 5. Test, benchmark and diagnostic modes never write the user's layout or change Explorer
    settings, and `OPENFENCES_DATA_DIR` isolates them completely.
@@ -115,6 +163,9 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
    otherwise lose fence membership. Missing items are simply not drawn.
 7. Never let an exception unwind through `WndProc`. It runs on a thread whose input queue is
    attached to Explorer's.
+8. **Never copy, never overwrite.** Moves into and out of storage are same-volume renames
+   (`MoveFileExW` without `MOVEFILE_COPY_ALLOWED`). A clash gets `name (2)`. The only deletion
+   is an updated shortcut replacing its predecessor, and that one goes to the Recycle Bin.
 
 ## 4. Threads
 

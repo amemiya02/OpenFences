@@ -15,6 +15,7 @@ internal sealed unsafe class AppHost : Win32Window
 {
     private const uint WM_TRAY = Native.WM_APP + 2, WM_SHELLCHANGE = Native.WM_APP + 3;
     private const uint SPI_SETDESKWALLPAPER = 0x0014, WM_QUERYENDSESSION = 0x0011, WM_ENDSESSION = 0x0016;
+    private const long ENDSESSION_CLOSEAPP = 0x1;
     private readonly uint _taskbarCreated = Native.RegisterWindowMessageW("TaskbarCreated");
     private Win32SyncContext _sync = null!;
     private FenceManager _mgr = null!;
@@ -226,12 +227,17 @@ internal sealed unsafe class AppHost : Win32Window
                 return 0;
             case WM_QUERYENDSESSION:
                 // Logoff / shutdown: the process is killed right after WM_ENDSESSION, so restore the
-                // desktop *now*, while Explorer is still alive to save a clean icon layout.
-                _mgr.Shutdown();
+                // desktop *now*, while Explorer is still alive to save a clean icon layout. When we
+                // start with Windows, fenced files stay in storage: no flash at the next sign-in.
+                // Not when an installer/uninstaller closes us through Restart Manager (ENDSESSION_CLOSEAPP):
+                // then we may never run again.
+                _mgr.Shutdown(keepStored: ((long)l & ENDSESSION_CLOSEAPP) == 0 && AutoStart.WillRunAtSignIn, sessionEnding: true);
                 return 1;
             case WM_ENDSESSION:
-                // Session end cancelled after we already restored: exit cleanly; the user can restart us.
-                if (w == 0) Native.PostQuitMessage(0);
+                // Session end cancelled after we already restored: put everything back and exit
+                // cleanly; the user can restart us.
+                if (w == 0) { _mgr.ReleaseStorage(); Native.PostQuitMessage(0); }
+                else _mgr.FinishSessionEnd();
                 return 0;
         }
         if (msg == _taskbarCreated)
@@ -343,6 +349,28 @@ internal static class AutoStart
             using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(Key);
             return k?.GetValue(Name) is string v && v.Equals(Command, StringComparison.OrdinalIgnoreCase);
         }
+    }
+
+    /// <summary>
+    /// Registered in the Run key, this very executable, and not disabled in Task Manager / Settings
+    /// (StartupApproved: an odd first byte means disabled).
+    /// </summary>
+    public static bool WillRunAtSignIn
+    {
+        get
+        {
+            if (!IsEnabled || !File.Exists(Environment.ProcessPath)) return false;
+            using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+            return k?.GetValue(Name) is not byte[] { Length: > 0 } state || (state[0] & 1) == 0;
+        }
+    }
+
+    /// <summary>Moves stored items back to the desktop at the next sign-in (once), without starting the UI.</summary>
+    public static void ScheduleStorageRestore()
+    {
+        using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\RunOnce");
+        k.SetValue("OpenFences restore", $"{Command} --restore-storage");
+        Log.Info("Some fenced items were still in use; scheduled moving them back to the desktop at the next sign-in.");
     }
 
     public static void Set(bool enabled)

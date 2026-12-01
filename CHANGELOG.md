@@ -4,6 +4,49 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] - 2026-12-01
+
+### Changed
+- **Fenced icons no longer flash on the desktop.** Before, a refresh (F5) or *Auto arrange* showed
+  them for a moment. Fenced files are now moved into a storage folder
+  (`%USERPROFILE%\OpenFences Storage`) instead of being moved off-screen, so Explorer's desktop no
+  longer has them and nothing can bring them back into view. The move is a rename on the same
+  drive: nothing is copied, and a file is never overwritten (a name clash gives `name (2)`).
+  - Fenced items come back to the desktop when you take them out of a fence, remove the fence, or
+    exit OpenFences.
+  - When OpenFences starts with Windows, they stay in storage across sign-out, so they don't flash
+    at sign-in either.
+  - After a crash or power loss they stay safely in the storage folder and are picked up again on
+    the next start. Anything there that no fence claims is moved back to the desktop.
+  - A file that is open in another program can't be moved. It stays in its fence, and you get a
+    message instead of it being left behind. If it is still open at sign-out and OpenFences won't
+    start again, it is moved back at the next sign-in.
+  - `OpenFences.exe --restore-storage` moves everything back to the desktop without starting
+    OpenFences.
+  - If the desktop is synced by OneDrive or lives on another drive, the storage folder is a hidden
+    `.OpenFences` folder inside the Desktop instead.
+- **Items dropped into a fence from a folder or app go straight into storage.** They never appear
+  on the desktop first.
+- **Your *Auto arrange* / *Align to grid* setting stays on.** Those are only switched off while
+  something still has to be hidden the old way (see below), and come back as soon as nothing does.
+- **Updated shortcuts replace the fenced ones.** Many apps (WeChat, QQ, …) recreate their desktop
+  shortcut on every update. The new shortcut now replaces the fenced one in place, and the old
+  one goes to the Recycle Bin. Before, you got a copy on the desktop as well.
+
+### Notes
+- Some items can't be moved and are still hidden off-screen, so they can flash briefly:
+  - shortcuts on the Public Desktop (`C:\Users\Public\Desktop`), which needs administrator
+    rights;
+  - This PC, Recycle Bin and other system icons;
+  - files that another program has open (retried every 3 seconds).
+- While a file is stored, its path is the storage path. For example, a document opened from a
+  fence shows up in the app's recent-files list under that path.
+
+### Fixed
+- **Items dragged from a folder into a fence landed on the desktop.** For a move on the same
+  drive, the shell moves the file itself and reports "nothing dropped". OpenFences took that at
+  face value and never adopted the file.
+
 ## [0.1.3] - 2026-12-01
 
 ### Fixed

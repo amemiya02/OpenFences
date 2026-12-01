@@ -13,10 +13,14 @@ namespace OpenFences.Fences;
 
 /// <summary>
 /// Owns the fences and keeps three things consistent: the persisted layout, the fence windows,
-/// and Explorer's real desktop icons (which are "parked" while they live inside a fence).
+/// and the user's real desktop items. A fenced file is moved into the storage folder
+/// (<see cref="DesktopStorage"/>), so Explorer's desktop simply doesn't have it and nothing can ever
+/// bring it back into view. Items that can't be moved (Public Desktop, This PC / Recycle Bin, files
+/// in use) are "parked" off-screen instead.
 ///
 /// Core invariant: when OpenFences is not running the desktop is a normal desktop. On exit every
-/// fenced icon is laid out where its fence was and Explorer's original folder flags are restored.
+/// stored item is moved back, every fenced icon is laid out where its fence was and Explorer's
+/// original folder flags are restored.
 /// </summary>
 internal sealed unsafe class FenceManager : IDisposable
 {
@@ -34,6 +38,17 @@ internal sealed unsafe class FenceManager : IDisposable
     private readonly List<(ArrivalMatcher Matcher, FenceWindow Fence, int Index)> _arrivals = [];
     private readonly DesktopDropForwarder _extDrop;
     private Dictionary<string, DesktopItem> _index = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, DesktopItem> _stored = new(StringComparer.OrdinalIgnoreCase);
+    private DesktopStorage? _storage;
+    private readonly HashSet<string> _moveFailLogged = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<PendingPlacement> _placements = [];
+    private bool _restoringFlags;
+
+    /// <summary>Items that just left storage, to be positioned once Explorer shows them.</summary>
+    private sealed record PendingPlacement(List<string> Names, FenceSlots Slots, long Deadline);
+
+    /// <summary>Where icons laid out "like the fence" go: first slot, columns, work area (screen coordinates).</summary>
+    private readonly record struct FenceSlots(int X, int Y, int Cols, RectI Work);
     private POINT _spacing = new(76, 100);
     private bool _refreshing, _refreshAgain, _shutdown, _reattaching;
     private long _lastTick;
@@ -51,6 +66,7 @@ internal sealed unsafe class FenceManager : IDisposable
     public IReadOnlyList<FenceWindow> Fences => _fences;
     public bool FencesVisible { get; private set; } = true;
     public ChangeWatcher? Watcher { get; set; }
+    public ChangeWatcher? StorageWatcher { get; private set; }
 
     public FenceManager(nint host, SynchronizationContext ui)
     {
@@ -68,6 +84,17 @@ internal sealed unsafe class FenceManager : IDisposable
     {
         Desktop = DesktopWindows.Find();
         if (!Desktop.IsValid) Log.Error("Desktop view not found; fences will run as standalone windows.");
+        if (!BenchMode)
+        {
+            _storage = DesktopStorage.Create();
+            if (_storage is not null)
+            {
+                _storage.IsClaimed = IsFenced;
+                ReconcileStorage();
+                _extDrop.TargetDir = _storage.Dir;
+                if (Watcher is not null) StorageWatcher = new ChangeWatcher(_host, Watcher.Message, _storage.Dir);
+            }
+        }
 
         if (Document.Fences.Count == 0) Document.Fences.Add(DefaultFence());
         var monitors = Monitors();
@@ -106,7 +133,10 @@ internal sealed unsafe class FenceManager : IDisposable
         IDropHandler h = f;
         var pt = new POINT(f.Body.CenterX, f.Body.CenterY);
         const uint all = DropEffect.Copy | DropEffect.Move | DropEffect.Link;
-        uint e1 = h.DragEnter(data, 0, pt, all), e2 = h.DragOver(0, pt, all), e3 = h.Drop(data, 0, pt, all);
+        // Key state of a left-button drag (as OLE reports it). Without MK_LBUTTON a folder's drop
+        // target treats the drag as a right-button drag and shows its "Copy here / Move here" menu.
+        const uint MK_LBUTTON = 1;
+        uint e1 = h.DragEnter(data, MK_LBUTTON, pt, all), e2 = h.DragOver(MK_LBUTTON, pt, all), e3 = h.Drop(data, 0, pt, all);
         Marshal.Release(data);
         Log.Info($"SELFTEST drop onto '{f.Model.Title}': DragEnter={e1} DragOver={e2} Drop={e3}");
         var sw = Stopwatch.StartNew();
@@ -178,12 +208,12 @@ internal sealed unsafe class FenceManager : IDisposable
                 _index = index;
                 if (snap.Spacing.X > 0) _spacing = snap.Spacing;
                 DesktopIconSize = snap.IconSize is >= 16 and <= 256 ? snap.IconSize : 48;
-                _itemsCache.Clear();
+                RescanStorage();
 
                 long now = Environment.TickCount64;
                 foreach (var a in _arrivals.ToList())
                 {
-                    var arrived = a.Matcher.Match(snap.Items.Select(i => i.ParsingName), IsFenced, now);
+                    var arrived = a.Matcher.Match(ArrivalPool(), IsFenced, now);
                     if (arrived.Count > 0 && _fences.Contains(a.Fence)) AdoptCore(arrived, a.Fence, a.Index);
                     if (a.Matcher.IsDone(now)) _arrivals.Remove(a);
                 }
@@ -191,15 +221,19 @@ internal sealed unsafe class FenceManager : IDisposable
                 // unreliable: keep looking while a drop is still expecting items.
                 if (_arrivals.Count > 0) Native.SetTimer(_host, TimerRefresh, 500, 0);
 
+                AbsorbUpdatedShortcuts();
+                StoreFencedDesktopItems(); // newly fenced files, a layout from an older version, retries
                 foreach (var f in _fences) f.OnItemsChanged();
-                RecoverOrphans(snap.Items);
+                RecoverOrphans(snap.Items.Where(i => _index.ContainsKey(i.ParsingName)));
+                ApplyPlacements();
 
-                // Anything fenced that Explorer shows somewhere else (new file, Explorer restart,
-                // display change re-layout) gets parked again.
-                var stray = _fences.SelectMany(f => ItemsOf(f.Model).Select(i => (i, f)))
-                    .Where(x => !_parkedAt.TryGetValue(x.i.ParsingName, out var at) || !Same(at, x.i.Position))
+                // Fenced items that could not be stored and that Explorer shows somewhere else
+                // (new item, Explorer restart, display change re-layout) get parked again.
+                var stray = FencedOnDesktop()
+                    .Where(x => !_parkedAt.TryGetValue(x.Item.ParsingName, out var at) || !Same(at, x.Item.Position))
                     .ToList();
                 if (stray.Count > 0) await ParkAsync(stray);
+                else await RestoreFlagsIfUnneededAsync();
             } while (_refreshAgain);
         }
         finally { _refreshing = false; }
@@ -240,12 +274,284 @@ internal sealed unsafe class FenceManager : IDisposable
         if (_itemsCache.TryGetValue(m.Id, out var list)) return list;
         if (BenchMode) return _itemsCache[m.Id] = m == Document.Fences[0] ? _index.Values.ToList() : [];
         list = new List<DesktopItem>(m.Items.Count);
-        foreach (var n in m.Items) if (_index.TryGetValue(n, out var it)) list.Add(it);
+        foreach (var n in m.Items) if (Lookup(n) is { } it) list.Add(it);
         _itemsCache[m.Id] = list;
         return list;
     }
 
-    public bool IsDesktopItem(string name) => _index.ContainsKey(name);
+    private DesktopItem? Lookup(string name) =>
+        _stored.TryGetValue(name, out var s) ? s : _index.TryGetValue(name, out var d) ? d : null;
+
+    /// <summary>A desktop icon or a stored fence item (drags between fences carry storage paths).</summary>
+    public bool IsDesktopItem(string name) => _index.ContainsKey(name) || _stored.ContainsKey(name);
+
+    /// <summary>Fenced items still in Explorer's desktop view (not stored): these need parking.</summary>
+    private List<(DesktopItem Item, FenceWindow Fence)> FencedOnDesktop() =>
+        _fences.SelectMany(f => ItemsOf(f.Model).Where(i => !i.Stored).Select(i => (i, f))).ToList();
+
+    // ---- storage ----------------------------------------------------------------------------
+
+    private IEnumerable<string> ArrivalPool() => _storage is not null ? _stored.Keys : _index.Keys;
+
+    private void RescanStorage()
+    {
+        _itemsCache.Clear();
+        if (_storage is null) { _stored.Clear(); return; }
+        var now = new Dictionary<string, DesktopItem>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in _storage.List())
+            if (_stored.TryGetValue(p, out var it) || (it = DesktopStorage.Resolve(p)) is not null) now[p] = it;
+        _stored = now;
+    }
+
+    /// <summary>
+    /// Serialises every change to storage + fence entries between the UI thread and
+    /// <see cref="EmergencyRestore"/>, which can run on any thread.
+    /// </summary>
+    private readonly object _storageLock = new();
+
+    /// <summary>
+    /// Moves every fenced item that is still a file in the user's Desktop folder into storage, keeping
+    /// its place in the fence. Items in use stay on the desktop (parked) and are retried by the audit.
+    /// </summary>
+    private bool StoreFencedDesktopItems()
+    {
+        if (_storage is null) return false;
+        bool moved = false;
+        lock (_storageLock)
+        {
+            if (_shutdown) return false;
+            foreach (var m in Document.Fences)
+            {
+                for (int i = 0; i < m.Items.Count; i++)
+                {
+                    string n = m.Items[i];
+                    if (!_storage.IsMovable(n)) continue;
+                    if (_storage.MoveIn(n, out string stored) == DesktopStorage.Outcome.Moved)
+                    {
+                        m.Items[i] = stored;
+                        _parkedAt.Remove(n);
+                        _index.Remove(n);
+                        _moveFailLogged.Remove(n);
+                        Renderer.ForgetIcon(n);
+                        moved = true;
+                    }
+                    else if (_moveFailLogged.Add(n))
+                        Log.Info($"'{Path.GetFileName(n)}' can't be moved into storage right now (in use?); it stays parked off-screen and is retried.");
+                }
+            }
+            // The layout is the only record of which stored file belongs to which fence: persist now.
+            if (moved) SaveNow();
+        }
+        if (moved) { RescanStorage(); MembershipChanged(); }
+        return moved;
+    }
+
+    /// <summary>
+    /// Installers and updaters recreate their desktop shortcut on every update. When a shortcut shows
+    /// up on the desktop with the same name as a fenced, stored one, and different content (a pasted
+    /// copy is byte-identical; an updated one isn't), the new one replaces the old one in place. The
+    /// old one goes to the Recycle Bin, instead of a duplicate staying on the desktop.
+    /// </summary>
+    private void AbsorbUpdatedShortcuts()
+    {
+        if (_storage is null || _stored.Count == 0) return;
+        bool changed = false;
+        var replaced = new List<string>();
+        lock (_storageLock)
+        {
+            if (_shutdown) return;
+            foreach (var d in _index.Values.ToList())
+            {
+                if (!DesktopStorage.IsShortcut(d.ParsingName) || IsFenced(d.ParsingName) || !_storage.IsMovable(d.ParsingName)) continue;
+                string stored = Path.Combine(_storage.Dir, Path.GetFileName(d.ParsingName));
+                if (!_stored.ContainsKey(stored) || !IsFenced(stored) || !DesktopStorage.ContentDiffers(stored, d.ParsingName)) continue;
+                if (_storage.ReplaceShortcut(stored, d.ParsingName, out string aside))
+                {
+                    replaced.Add(aside);
+                    Log.Info($"Updated shortcut '{Path.GetFileName(stored)}' replaced the fenced one.");
+                    _index.Remove(d.ParsingName);
+                    _stored.Remove(stored); // re-resolved below: new target, new icon
+                    Renderer.ForgetIcon(stored);
+                    _iconPending.RemoveWhere(k => k.Item1.Equals(stored, StringComparison.OrdinalIgnoreCase));
+                    changed = true;
+                }
+            }
+        }
+        // Outside the lock: recycling can show a confirmation (Recycle Bin disabled) that pumps messages.
+        foreach (var aside in replaced)
+            if (!ShellOps.Recycle(aside) && DesktopStorage.Exists(aside))
+            {
+                Log.Error($"Could not recycle the replaced shortcut {aside}; returning it to the desktop.");
+                lock (_storageLock) _storage.MoveOut(aside);
+            }
+        if (changed) { RescanStorage(); MembershipChanged(); }
+    }
+
+    /// <summary>Startup: anything in storage that no fence claims (e.g. after a crash) goes back to the desktop.</summary>
+    private void ReconcileStorage()
+    {
+        if (_storage is null) return;
+        lock (_storageLock)
+        {
+            var claimed = new HashSet<string>(Document.Fences.SelectMany(m => m.Items), StringComparer.OrdinalIgnoreCase);
+            int n = 0, resumed = 0;
+            foreach (var p in _storage.List())
+            {
+                if (claimed.Contains(p)) continue;
+                // Crash between the move into storage and saving the layout: the fence entry still
+                // names the desktop path, which no longer exists. Re-attach the file to that entry.
+                string was = Path.Combine(_storage.DesktopDir, Path.GetFileName(p));
+                var owner = DesktopStorage.Exists(was) ? null : Document.Fences.FirstOrDefault(m => m.Items.Contains(was, StringComparer.OrdinalIgnoreCase));
+                if (owner is not null)
+                {
+                    owner.Items[owner.Items.FindIndex(x => x.Equals(was, StringComparison.OrdinalIgnoreCase))] = p;
+                    resumed++;
+                }
+                else if (_storage.MoveOut(p) is not null) n++;
+            }
+            if (resumed > 0) { Log.Info($"Re-attached {resumed} stored item(s) to their fence after an interrupted move."); SaveNow(); }
+            if (n > 0) Log.Info($"Moved {n} unclaimed item(s) from the storage folder back to the desktop.");
+        }
+    }
+
+    /// <summary>
+    /// <c>--restore-storage</c>: moves every stored item back to the desktop without starting the UI.
+    /// Scheduled via RunOnce when files were still open at log-off and OpenFences won't start again.
+    /// </summary>
+    public static int RestoreStorageOffline()
+    {
+        var store = new LayoutStore(LayoutStore.DefaultPath);
+        var doc = store.Load();
+        var storage = DesktopStorage.Create();
+        if (storage is null) return 1;
+        storage.IsClaimed = n => doc.Fences.Any(m => m.Items.Contains(n, StringComparer.OrdinalIgnoreCase));
+        int moved = 0, stuck = 0;
+        foreach (var m in doc.Fences)
+            for (int i = 0; i < m.Items.Count; i++)
+            {
+                if (!storage.IsStored(m.Items[i]) || !DesktopStorage.Exists(m.Items[i])) continue;
+                if (storage.MoveOut(m.Items[i]) is { } back) { m.Items[i] = back; moved++; } else stuck++;
+            }
+        foreach (var p in storage.List())
+            if (!doc.Fences.Any(m => m.Items.Contains(p, StringComparer.OrdinalIgnoreCase)) && storage.MoveOut(p) is not null) moved++;
+        store.Save(doc);
+        Log.Info($"--restore-storage: moved {moved} item(s) back to the desktop; {stuck} still in use.");
+        return stuck == 0 ? 0 : 2;
+    }
+
+    /// <summary>
+    /// Moves every stored item back to the desktop; fence entries become desktop paths again. Files
+    /// that are open in another program can't be moved: they are retried for a moment, then stay in
+    /// storage under their fence entry (and are picked up again on the next start). Returns those.
+    /// </summary>
+    private List<string> UnstoreAll()
+    {
+        var stuck = new List<string>();
+        if (_storage is null) return stuck;
+        lock (_storageLock)
+        {
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                stuck.Clear();
+                foreach (var m in Document.Fences.ToArray())
+                {
+                    var items = m.Items.ToArray(); // EmergencyRestore may run while the UI thread edits a fence
+                    foreach (var n in items)
+                    {
+                        if (!_storage.IsStored(n) || !DesktopStorage.Exists(n)) continue;
+                        if (_storage.MoveOut(n) is { } back)
+                        {
+                            int i = m.Items.FindIndex(x => x.Equals(n, StringComparison.OrdinalIgnoreCase));
+                            if (i >= 0) m.Items[i] = back;
+                        }
+                        else stuck.Add(n);
+                    }
+                }
+                if (stuck.Count == 0) break;
+                Thread.Sleep(200);
+            }
+            var claimed = new HashSet<string>(Document.Fences.ToArray().SelectMany(m => m.Items.ToArray()), StringComparer.OrdinalIgnoreCase);
+            foreach (var p in _storage.List())
+                if (!claimed.Contains(p)) _storage.MoveOut(p); // nothing unclaimed may stay behind
+            if (stuck.Count > 0) Log.Error($"{stuck.Count} fenced item(s) are in use and stay in {_storage.Dir} until the next start: {string.Join(", ", stuck.Select(Path.GetFileName))}");
+        }
+        return stuck;
+    }
+
+    /// <summary>
+    /// Moves items back to the desktop and positions them once Explorer lists them. Returns the items
+    /// that could not be moved (open in another program); the caller keeps those in their fence.
+    /// </summary>
+    private List<string> ReturnToDesktop(IEnumerable<string> names, FenceSlots slots)
+    {
+        var back = new List<string>();
+        var stuck = new List<string>();
+        lock (_storageLock)
+        {
+            foreach (var n in names)
+            {
+                _parkedAt.Remove(n);
+                if (_storage is not null && _storage.IsStored(n))
+                {
+                    if (!DesktopStorage.Exists(n)) continue; // deleted meanwhile: nothing to bring back
+                    if (_storage.MoveOut(n) is { } d) back.Add(d);
+                    else stuck.Add(n);
+                }
+                else if (_index.ContainsKey(n)) back.Add(n); // parked desktop icon
+            }
+        }
+        RescanStorage();
+        if (back.Count > 0)
+        {
+            _placements.Add(new PendingPlacement(back, slots, Environment.TickCount64 + 5000));
+            ApplyPlacements();
+        }
+        return stuck;
+    }
+
+    private static void ReportInUse(IReadOnlyList<string> stuck, nint owner) =>
+        Native.MessageBoxW(owner,
+            $"{stuck.Count} item(s) are open in another program and stay in the fence for now:\n\n" +
+            string.Join("\n", stuck.Select(Path.GetFileName)) + "\n\nClose them, then try again.",
+            "OpenFences", 0x40 /*MB_ICONINFORMATION*/);
+
+    private void ApplyPlacements()
+    {
+        if (_placements.Count == 0) return;
+        long now = Environment.TickCount64;
+        foreach (var p in _placements.ToList())
+        {
+            var present = p.Names.Where(_index.ContainsKey).Select(n => _index[n]).ToList();
+            if (present.Count < p.Names.Count && now < p.Deadline) continue;
+            _placements.Remove(p);
+            if (present.Count > 0 && Desktop.IsValid)
+                _ = PositionLoggedAsync(ToDesktopMoves(present, p.Slots.X, p.Slots.Y, p.Slots.Cols, p.Slots.Work), "return to desktop");
+        }
+        if (_placements.Count > 0) Native.SetTimer(_host, TimerRefresh, 150, 0);
+    }
+
+    /// <summary>
+    /// Auto-arrange / align-to-grid only have to be off while something is parked. Once every fenced
+    /// item is in storage, the user's own setting comes back.
+    /// </summary>
+    private async Task RestoreFlagsIfUnneededAsync()
+    {
+        if (Document.OriginalFolderFlags is not uint flags || _parking || _restoringFlags || _shutdown || BenchMode || !Desktop.IsValid) return;
+        if (FencedOnDesktop().Count > 0) return;
+        _restoringFlags = true;
+        try
+        {
+            await _bridge.SetFolderFlagsAsync(DesktopBridge.FWF_AUTOARRANGE | DesktopBridge.FWF_SNAPTOGRID, flags);
+            if (FencedOnDesktop().Count == 0 && !_parking)
+            {
+                Document.OriginalFolderFlags = null;
+                SaveNow();
+                Log.Info("Nothing is parked any more: restored the desktop's auto-arrange/align-to-grid setting.");
+            }
+        }
+        catch (Exception ex) { Log.Error("Restoring auto-arrange/align-to-grid failed", ex); }
+        finally { _restoringFlags = false; }
+    }
 
     // ---- parking --------------------------------------------------------------------------
 
@@ -358,12 +664,13 @@ internal sealed unsafe class FenceManager : IDisposable
     private async Task AuditAsync()
     {
         if (_auditing || _parking || _shutdown || BenchMode || !Desktop.IsValid) return;
-        var fenced = _fences.SelectMany(f => ItemsOf(f.Model).Select(i => (i, f))).ToList();
-        if (fenced.Count == 0) return;
+        var fenced = FencedOnDesktop();
+        if (fenced.Count > 0 && StoreFencedDesktopItems()) fenced = FencedOnDesktop(); // files no longer in use
+        if (fenced.Count == 0) { await RestoreFlagsIfUnneededAsync(); return; }
         _auditing = true;
         try
         {
-            var (flags, positions) = await _bridge.AuditAsync(fenced.Select(x => x.i.Pidl).ToList());
+            var (flags, positions) = await _bridge.AuditAsync(fenced.Select(x => x.Item.Pidl).ToList());
             const uint mask = DesktopBridge.FWF_AUTOARRANGE | DesktopBridge.FWF_SNAPTOGRID;
             if ((flags & mask) != 0 && !_warnedFlags)
             {
@@ -373,7 +680,7 @@ internal sealed unsafe class FenceManager : IDisposable
             var park = ParkPoint();
             var escaped = new List<(DesktopItem, FenceWindow)>();
             for (int i = 0; i < fenced.Count; i++)
-                if (positions[i] is { } p && !Same(p, park)) { _parkedAt.Remove(fenced[i].i.ParsingName); escaped.Add(fenced[i]); }
+                if (positions[i] is { } p && !Same(p, park)) { _parkedAt.Remove(fenced[i].Item.ParsingName); escaped.Add(fenced[i]); }
             if (escaped.Count > 0)
             {
                 Log.Info($"Audit: {escaped.Count} fenced icon(s) were visible on the desktop; hiding them again.");
@@ -431,12 +738,12 @@ internal sealed unsafe class FenceManager : IDisposable
         return result;
     }
 
-    /// <summary>Desktop icon positions that reproduce the fence's layout (used on exit / fence removal).</summary>
-    private List<(Pidl, POINT)> LayoutInFence(FenceWindow f, IReadOnlyList<DesktopItem> items)
+    /// <summary>Desktop slots that reproduce the fence's layout (used on exit / fence removal).</summary>
+    private FenceSlots SlotsOf(FenceWindow f)
     {
         float s = f.Model.Dpi / 96f;
         int cols = Math.Max(1, (f.Body.W - (int)(12 * s)) / Math.Max(1, _spacing.X));
-        return ToDesktopMoves(items, f.Body.X + (int)(6 * s), f.Body.Y + (int)(36 * s), cols, WorkAreaFor(f.Body));
+        return new FenceSlots(f.Body.X + (int)(6 * s), f.Body.Y + (int)(36 * s), cols, WorkAreaFor(f.Body));
     }
 
     // ---- membership -----------------------------------------------------------------------
@@ -465,15 +772,13 @@ internal sealed unsafe class FenceManager : IDisposable
         target.Items.InsertRange(Math.Clamp(modelIndex, 0, target.Items.Count), names);
         MembershipChanged();
 
-        var toPark = names.Where(n => _index.ContainsKey(n) && !_parkedAt.ContainsKey(n)).Select(n => (_index[n], fence)).ToList();
+        StoreFencedDesktopItems(); // desktop files leave the desktop right away
+        var toPark = names.Where(n => _index.ContainsKey(n) && IsFenced(n) && !_parkedAt.ContainsKey(n)).Select(n => (_index[n], fence)).ToList();
         _ = ParkAsync(toPark);
     }
 
     public void ReleaseToDesktop(IReadOnlyList<string> names, POINT? screenAt, FenceWindow from)
     {
-        foreach (var m in Document.Fences) m.Items.RemoveAll(n => names.Contains(n, StringComparer.OrdinalIgnoreCase));
-        MembershipChanged();
-
         // Drop point, or just beside the fence (never underneath it, where it would be hidden).
         var wa = WorkAreaFor(from.Body);
         POINT origin = screenAt is { } at
@@ -481,9 +786,13 @@ internal sealed unsafe class FenceManager : IDisposable
             : from.Body.Right + _spacing.X < wa.Right
                 ? new POINT(from.Body.Right + 12, from.Body.Y)
                 : new POINT(from.Body.X - _spacing.X - 12, from.Body.Y);
-        var items = names.Where(_index.ContainsKey).Select(n => _index[n]).ToList();
-        foreach (var it in items) _parkedAt.Remove(it.ParsingName);
-        _ = PositionLoggedAsync(ToDesktopMoves(items, origin.X, origin.Y, 1, wa), "release");
+        // Membership changes only for what actually left storage: a file that is open elsewhere
+        // stays in its fence rather than becoming an invisible, unclaimed stored file.
+        var stuck = ReturnToDesktop(names, new FenceSlots(origin.X, origin.Y, 1, wa));
+        var left = names.Except(stuck, StringComparer.OrdinalIgnoreCase).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in Document.Fences) m.Items.RemoveAll(left.Contains);
+        MembershipChanged();
+        if (stuck.Count > 0) ReportInUse(stuck, from.Hwnd);
     }
 
     private async Task PositionLoggedAsync(List<(Pidl, POINT)> moves, string what)
@@ -510,7 +819,7 @@ internal sealed unsafe class FenceManager : IDisposable
 
     public void SortByName(FenceWindow f)
     {
-        f.Model.Items.Sort((a, b) => string.Compare(_index.GetValueOrDefault(a)?.DisplayName ?? a, _index.GetValueOrDefault(b)?.DisplayName ?? b, StringComparison.CurrentCultureIgnoreCase));
+        f.Model.Items.Sort((a, b) => string.Compare(Lookup(a)?.DisplayName ?? a, Lookup(b)?.DisplayName ?? b, StringComparison.CurrentCultureIgnoreCase));
         MembershipChanged();
     }
 
@@ -523,8 +832,24 @@ internal sealed unsafe class FenceManager : IDisposable
 
     public void RenameItem(DesktopItem item, string newName, nint hwnd)
     {
-        if (ShellOps.Rename(item.Pidl, newName, hwnd) is null) Log.Info($"Rename of '{item.DisplayName}' was rejected by the shell.");
-        // The resulting SHCNE_RENAMEITEM keeps fence membership in sync.
+        var renamed = ShellOps.Rename(item.Pidl, newName, hwnd);
+        if (renamed is null) { Log.Info($"Rename of '{item.DisplayName}' was rejected by the shell."); return; }
+        // Desktop items: the resulting SHCNE_RENAMEITEM keeps fence membership in sync. Stored items are
+        // updated right away (file-system notifications are not reliable on every machine).
+        if (item.Stored && ShellOps.ParsingName(renamed) is { } now && !now.Equals(item.ParsingName, StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var m in Document.Fences)
+            {
+                // An entry for a deleted file that had the new name would now point at this item too.
+                m.Items.RemoveAll(n => n.Equals(now, StringComparison.OrdinalIgnoreCase));
+                int i = m.Items.FindIndex(n => n.Equals(item.ParsingName, StringComparison.OrdinalIgnoreCase));
+                if (i >= 0) m.Items[i] = now;
+            }
+            Renderer.ForgetIcon(item.ParsingName);
+            SaveNow();
+            RescanStorage();
+            MembershipChanged();
+        }
     }
 
     // ---- fence lifecycle ---------------------------------------------------------------------
@@ -559,10 +884,17 @@ internal sealed unsafe class FenceManager : IDisposable
 
     public void RemoveFence(FenceWindow f)
     {
-        var items = ItemsOf(f.Model);
-        var moves = LayoutInFence(f, items);
-        foreach (var it in items) _parkedAt.Remove(it.ParsingName);
-        _ = PositionLoggedAsync(moves, "remove fence");
+        var slots = SlotsOf(f);
+        var stuck = ReturnToDesktop(f.Model.Items.ToList(), slots);
+        if (stuck.Count > 0)
+        {
+            // Keep the fence with what is still in use, so nothing is left stored without an owner.
+            var keep = stuck.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            f.Model.Items.RemoveAll(n => !keep.Contains(n));
+            MembershipChanged();
+            ReportInUse(stuck, f.Hwnd);
+            return;
+        }
         Document.Fences.Remove(f.Model);
         _fences.Remove(f);
         _animating.Remove(f);
@@ -778,14 +1110,15 @@ internal sealed unsafe class FenceManager : IDisposable
     public uint ExternalDrop(nint data, uint keys, POINT pt, uint allowed, FenceWindow fence, int index)
     {
         var names = ShellOps.NamesFromDataObject(data);
-        var before = _index.Keys.ToList();
+        RescanStorage();
+        var before = ArrivalPool().ToList();
         uint eff = _extDrop.Drop(data, keys, pt, allowed);
         // Do NOT gate on the returned effect: for an optimized move (same drive, the usual case when
         // dragging from an Explorer folder) the shell performs the move itself, asynchronously, and
         // reports DROPEFFECT_NONE so the source won't delete anything. Watching for arrivals is
         // always safe: only items that actually appear on the desktop, at most as many as were
         // dropped, within the time window, are adopted.
-        var expected = _extDrop.ExpectedDesktopNames(names).ToList();
+        var expected = _extDrop.ExpectedNames(names).ToList();
         _arrivals.Add((new ArrivalMatcher(before, expected, names.Count > 0 ? names.Count : null,
             Environment.TickCount64), fence, index));
         RequestRefresh();
@@ -794,24 +1127,43 @@ internal sealed unsafe class FenceManager : IDisposable
 
     // ---- shutdown ----------------------------------------------------------------------------
 
-    /// <summary>Restores a normal desktop: icons laid out where their fences were, original folder flags back.</summary>
-    public void Shutdown()
+    /// <summary>
+    /// Restores a normal desktop: stored items moved back, icons laid out where their fences were,
+    /// original folder flags back.
+    /// </summary>
+    /// <param name="keepStored">
+    /// Windows is logging off and OpenFences starts with Windows: leave stored items in storage, so
+    /// they don't flash onto the desktop at the next sign-in before OpenFences is running again.
+    /// </param>
+    /// <param name="sessionEnding">Windows is logging off: no UI may be shown.</param>
+    public void Shutdown(bool keepStored = false, bool sessionEnding = false)
     {
         if (_shutdown) return;
         _shutdown = true;
         if (_winEventHook != 0) { Native.UnhookWinEvent(_winEventHook); _winEventHook = 0; }
         SaveNow();
 
-        var moves = new List<(Pidl, POINT)>();
-        if (Desktop.IsValid && !BenchMode) foreach (var f in _fences) moves.AddRange(LayoutInFence(f, ItemsOf(f.Model)));
+        var slots = _fences.Select(f => (f.Model, SlotsOf(f))).ToList();
+        List<string> stuck = [];
+        if (keepStored) Log.Info("Session ending: fenced items stay in the storage folder until the next start.");
+        else stuck = UnstoreAll();
+        _stuckAtSessionEnd = sessionEnding && stuck.Count > 0;
+        SaveNow(); // fence entries now name desktop paths again: persist before anything else can fail
 
         // Destroy our child windows *before* blocking on Explorer, so Explorer can never be
         // waiting on a window owned by this (blocked) thread.
         foreach (var f in _fences) f.Dispose();
         _fences.Clear();
 
-        RestoreDesktop(moves);
+        RestoreDesktop(slots);
         SaveNow();
+
+        if (stuck.Count > 0 && !sessionEnding && _storage is not null)
+            Native.MessageBoxW(0,
+                $"{stuck.Count} fenced item(s) are open in another program and could not be moved back to the desktop:\n\n" +
+                string.Join("\n", stuck.Select(Path.GetFileName)) +
+                $"\n\nThey are safe in \"{_storage.Dir}\" and stay in their fence. They return to the desktop the next time OpenFences exits.",
+                "OpenFences", 0x40 /*MB_ICONINFORMATION*/);
     }
 
     /// <summary>
@@ -819,14 +1171,36 @@ internal sealed unsafe class FenceManager : IDisposable
     /// never skips the flag restore, and the saved original flags are only forgotten once the
     /// restore has been verified, so a failure is retried on the next start/exit.
     /// </summary>
-    private void RestoreDesktop(List<(Pidl, POINT)> moves)
+    private void RestoreDesktop(List<(FenceModel Model, FenceSlots Slots)> slots)
     {
         // A benchmark may run next to a live instance; restoring flags would un-hide that instance's icons.
         if (BenchMode) return;
         try
         {
-            if (moves.Count > 0 && !_bridge.PositionAsync(moves).Wait(TimeSpan.FromSeconds(5)))
-                Log.Error("Restoring icon positions timed out.");
+            if (Desktop.IsValid && slots.Count > 0)
+            {
+                // Items that just came back from storage appear in Explorer's view asynchronously:
+                // wait (briefly) until it lists them, so they can be laid out where their fence was.
+                var wanted = slots.SelectMany(s => s.Model.Items)
+                    .Where(n => _index.ContainsKey(n) || File.Exists(n) || Directory.Exists(n))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var sw = Stopwatch.StartNew();
+                while (true)
+                {
+                    var t = _bridge.SnapshotAsync();
+                    if (!t.Wait(TimeSpan.FromSeconds(2))) break;
+                    var idx = new Dictionary<string, DesktopItem>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var it in t.Result.Items) idx.TryAdd(it.ParsingName, it);
+                    _index = idx;
+                    if (wanted.All(idx.ContainsKey) || sw.ElapsedMilliseconds > 3000) break;
+                    Thread.Sleep(60);
+                }
+                var moves = new List<(Pidl, POINT)>();
+                foreach (var (m, s) in slots)
+                    moves.AddRange(ToDesktopMoves(m.Items.Where(_index.ContainsKey).Select(n => _index[n]).ToList(), s.X, s.Y, s.Cols, s.Work));
+                if (moves.Count > 0 && !_bridge.PositionAsync(moves).Wait(TimeSpan.FromSeconds(5)))
+                    Log.Error("Restoring icon positions timed out.");
+            }
         }
         catch (Exception ex) { Log.Error("Restoring icon positions failed", ex); }
 
@@ -842,28 +1216,56 @@ internal sealed unsafe class FenceManager : IDisposable
         catch (Exception ex) { Log.Error("Restoring auto-arrange/snap failed; will retry next time", ex); }
     }
 
+    /// <summary>Puts stored items back on the desktop after <see cref="Shutdown"/> kept them (log-off cancelled).</summary>
+    public void ReleaseStorage()
+    {
+        var stuck = UnstoreAll();
+        SaveNow();
+        if (stuck.Count > 0) ReportInUse(stuck, 0);
+    }
+
+    private bool _stuckAtSessionEnd;
+
+    /// <summary>
+    /// WM_ENDSESSION(TRUE): editors that still held fenced documents at WM_QUERYENDSESSION have closed
+    /// them by now, so retry. Anything still stuck is moved back by a RunOnce entry at the next sign-in.
+    /// </summary>
+    public void FinishSessionEnd()
+    {
+        if (!_stuckAtSessionEnd) return;
+        var stuck = UnstoreAll();
+        SaveNow();
+        if (stuck.Count > 0) AutoStart.ScheduleStorageRestore();
+    }
+
+
     /// <summary>
     /// Last-chance restore from an unhandled exception on an arbitrary thread: touches no windows,
-    /// only asks Explorer (via the bridge thread) to bring icons back and restore its flags.
+    /// moves stored files back and asks Explorer (via the bridge thread) to restore icons and flags.
     /// </summary>
     public void EmergencyRestore()
     {
         if (_shutdown) return;
-        _shutdown = true; // also stops any in-flight park from re-hiding icons
+        lock (_storageLock) _shutdown = true; // waits for an in-flight store on the UI thread; stops any further one
+        // Independent steps: a failure in one never skips the next.
+        List<(FenceModel, FenceSlots)> slots = [];
+        try { slots = _fences.ToArray().Select(f => (f.Model, SlotsOf(f))).ToList(); }
+        catch (Exception ex) { Log.Error("Emergency restore: reading fence geometry failed", ex); }
         try
         {
-            var moves = new List<(Pidl, POINT)>();
-            if (Desktop.IsValid && !BenchMode) foreach (var f in _fences.ToArray()) moves.AddRange(LayoutInFence(f, ItemsOf(f.Model)));
-            RestoreDesktop(moves);
-            SaveNow();
+            if (UnstoreAll().Count > 0 && !AutoStart.WillRunAtSignIn) AutoStart.ScheduleStorageRestore();
         }
-        catch (Exception ex) { Log.Error("Emergency restore failed", ex); }
+        catch (Exception ex) { Log.Error("Emergency restore: moving stored items back failed", ex); }
+        try { SaveNow(); } catch (Exception ex) { Log.Error("Emergency restore: saving failed", ex); }
+        try { RestoreDesktop(slots); } catch (Exception ex) { Log.Error("Emergency restore: restoring the desktop failed", ex); }
+        try { SaveNow(); } catch (Exception ex) { Log.Error("Emergency restore: saving failed", ex); }
     }
 
     public void Dispose()
     {
         Shutdown();
         Watcher?.Dispose();
+        StorageWatcher?.Dispose();
         _icons.Dispose();
         _bridge.Dispose();
         Renderer.Dispose();

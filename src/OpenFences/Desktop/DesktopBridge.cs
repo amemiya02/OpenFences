@@ -5,7 +5,11 @@ using OpenFences.Shell;
 
 namespace OpenFences.Desktop;
 
-public sealed record DesktopItem(Pidl Pidl, string ParsingName, string DisplayName, POINT Position);
+/// <summary>A desktop icon, or (<see cref="Stored"/>) a fenced file kept in the storage folder.</summary>
+public sealed record DesktopItem(Pidl Pidl, string ParsingName, string DisplayName, POINT Position)
+{
+    public bool Stored { get; init; }
+}
 
 public sealed record DesktopSnapshot(IReadOnlyList<DesktopItem> Items, POINT Spacing, int IconSize, uint FolderFlags);
 

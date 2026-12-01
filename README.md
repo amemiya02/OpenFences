@@ -63,7 +63,7 @@ C++" workload from Visual Studio Build Tools.
 | Rename | ⋯ → *Rename fence*. **F2** renames the selected item |
 | Transparency | ⋯ → *Transparency*, or **Ctrl + mouse wheel** over a fence |
 | Items | Double-click / **Enter** opens. Right-click shows the Explorer menu. **Del** recycles. **Ctrl+C/X/A**, arrow keys |
-| Exit | Tray → *Exit*. Icons are laid out where the fences were |
+| Exit | Tray → *Exit*. Fenced files return to the desktop, laid out where the fences were |
 
 Layout is stored in `%LOCALAPPDATA%\OpenFences\layout.json`. Run `OpenFences.exe --diagnose`
 for a read-only health report (`diagnose.txt` in the same folder), or `--bench` for a
@@ -71,5 +71,14 @@ frame-time, memory and GC report (`bench.txt`). Neither one moves icons.
 
 Why C# rather than C++? The measured answer is in [docs/LANGUAGE-DECISION.md](docs/LANGUAGE-DECISION.md).
 
-> While icons are fenced, Explorer's *Auto arrange* and *Align icons to grid* are switched off so
-> parked icons stay hidden. Your original settings are restored when OpenFences exits.
+> **Where fenced files are while OpenFences runs:** in `%USERPROFILE%\OpenFences Storage`, so
+> they never flash onto the desktop. That folder is on the same drive as your Desktop, so moving
+> a file is just a rename; nothing is copied, and a file is never overwritten. Taking an item out
+> of a fence, removing the fence, or exiting OpenFences moves the files back.
+>
+> If you ever remove OpenFences without exiting it, your files are still in that folder. Run
+> `OpenFences.exe --restore-storage`, or move them back yourself.
+>
+> Items that can't be moved (Public Desktop shortcuts, This PC / Recycle Bin, files in use) are
+> hidden off-screen instead. Only while such an item is fenced, *Auto arrange* and *Align icons
+> to grid* are switched off; your setting comes back as soon as nothing needs that.

@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using OpenFences.App;
 using OpenFences.Interop;
 
 namespace OpenFences.Shell;
@@ -47,13 +48,45 @@ internal static unsafe class ShellOps
         Native.ShellExecuteExW(&sei);
     }
 
-    public static IContextMenu? GetContextMenu(IReadOnlyList<Pidl> pidls, nint hwnd)
+    /// <summary>
+    /// Runs <paramref name="f"/> with the folder that contains the first item and the child ids of
+    /// every item in that same folder. Desktop items are children of the desktop root; items kept in
+    /// the storage folder live in a normal file-system folder. A selection spanning both (rare: only
+    /// items that could not be moved) acts on the first item's folder.
+    /// </summary>
+    private static T WithFolder<T>(IReadOnlyList<Pidl> pidls, T failed, Func<IShellFolder, IReadOnlyList<Pidl>, T> f)
     {
-        if (pidls.Count == 0) return null;
-        using var arr = new PidlArray(pidls);
-        int hr = Desktop.GetUIObjectOf(hwnd, arr.Count, arr.Ptr, typeof(IContextMenu).GUID, 0, out nint p);
-        return ComHelper.TryWrap<IContextMenu>(hr, p);
+        if (pidls.Count == 0) return failed;
+        var parent = pidls[0].Parent;
+        // Compare folders through the shell, not byte-wise: a file-system item id embeds the folder's
+        // timestamp, which changes whenever something is added to or removed from it.
+        var group = pidls.Where(p => SameFolder(p.Parent, parent)).ToList();
+        if (group.Count < pidls.Count) Log.Info($"Shell command limited to {group.Count} of {pidls.Count} items (they are in different folders).");
+        if (parent.IsEmpty) return f(Desktop, group);
+        nint pf;
+        using (var pin = parent.Pin())
+            if (Desktop.BindToObject(pin.Ptr, 0, typeof(IShellFolder).GUID, out pf) < 0 || pf == 0) return failed;
+        var folder = ComHelper.Wrap<IShellFolder>(pf);
+        try { return f(folder, group.Select(p => p.Last).ToList()); }
+        finally { ComHelper.Dispose(folder); }
     }
+
+    private static bool SameFolder(Pidl a, Pidl b)
+    {
+        if (a.Equals(b)) return true;
+        if (a.IsEmpty || b.IsEmpty) return false;
+        using var pa = a.Pin();
+        using var pb = b.Pin();
+        return Native.ILIsEqual(pa.Ptr, pb.Ptr);
+    }
+
+    public static IContextMenu? GetContextMenu(IReadOnlyList<Pidl> pidls, nint hwnd) =>
+        WithFolder<IContextMenu?>(pidls, null, (folder, children) =>
+        {
+            using var arr = new PidlArray(children);
+            int hr = folder.GetUIObjectOf(hwnd, arr.Count, arr.Ptr, typeof(IContextMenu).GUID, 0, out nint p);
+            return ComHelper.TryWrap<IContextMenu>(hr, p);
+        });
 
     /// <summary>The IDataObject Explorer would hand out when dragging <paramref name="path"/> (AddRef'd), or 0.</summary>
     public static nint DataObjectForPath(string path)
@@ -74,12 +107,13 @@ internal static unsafe class ShellOps
     }
 
     /// <summary>Returns an AddRef'd IDataObject for drag &amp; drop / clipboard.</summary>
-    public static nint GetDataObject(IReadOnlyList<Pidl> pidls, nint hwnd)
-    {
-        using var arr = new PidlArray(pidls);
-        var iid = new Guid("0000010E-0000-0000-C000-000000000046");
-        return Desktop.GetUIObjectOf(hwnd, arr.Count, arr.Ptr, iid, 0, out nint p) >= 0 ? p : 0;
-    }
+    public static nint GetDataObject(IReadOnlyList<Pidl> pidls, nint hwnd) =>
+        WithFolder<nint>(pidls, 0, (folder, children) =>
+        {
+            using var arr = new PidlArray(children);
+            var iid = new Guid("0000010E-0000-0000-C000-000000000046");
+            return folder.GetUIObjectOf(hwnd, arr.Count, arr.Ptr, iid, 0, out nint p) >= 0 ? p : 0;
+        });
 
     /// <summary>Runs a canonical verb ("delete", "properties", "cut", "copy") on items.</summary>
     public static bool InvokeVerb(IReadOnlyList<Pidl> pidls, string verb, nint hwnd, bool shift = false)
@@ -107,13 +141,41 @@ internal static unsafe class ShellOps
     }
 
     /// <summary>Renames an item through the shell (handles extensions, validation, undo). Returns the new PIDL.</summary>
-    public static Pidl? Rename(Pidl pidl, string newName, nint hwnd)
+    public static Pidl? Rename(Pidl pidl, string newName, nint hwnd) =>
+        WithFolder<Pidl?>([pidl], null, (folder, children) =>
+        {
+            using var pin = children[0].Pin();
+            fixed (char* n = newName)
+            {
+                int hr = folder.SetNameOf(hwnd, pin.Ptr, n, SHGDN_INFOLDER, out nint np);
+                return hr >= 0 && np != 0 ? Pidl.Combine(pidl.Parent, Pidl.FromNativeAndFree(np)) : null;
+            }
+        });
+
+    /// <summary>Desktop-absolute parsing name of an absolute PIDL (a file-system path for files).</summary>
+    public static string? ParsingName(Pidl pidl)
     {
         using var pin = pidl.Pin();
-        fixed (char* n = newName)
+        return Native.SHGetNameFromIDList(pin.Ptr, 0x80028000, out nint s) >= 0 ? Native.TakeCoTaskString(s) : null;
+    }
+
+    public static string? DisplayName(Pidl pidl)
+    {
+        using var pin = pidl.Pin();
+        return Native.SHGetNameFromIDList(pin.Ptr, 0 /*SIGDN_NORMALDISPLAY*/, out nint s) >= 0 ? Native.TakeCoTaskString(s) : null;
+    }
+
+    /// <summary>Sends files/folders to the Recycle Bin silently (undoable). Returns true on success.</summary>
+    public static bool Recycle(string path)
+    {
+        fixed (char* from = path + "\0\0")
         {
-            int hr = Desktop.SetNameOf(hwnd, pin.Ptr, n, SHGDN_INFOLDER, out nint np);
-            return hr >= 0 && np != 0 ? Pidl.FromNativeAndFree(np) : null;
+            var op = new SHFILEOPSTRUCTW
+            {
+                wFunc = Native.FO_DELETE, pFrom = from,
+                fFlags = (ushort)(Native.FOF_ALLOWUNDO | Native.FOF_NOCONFIRMATION | Native.FOF_SILENT | Native.FOF_NOERRORUI | Native.FOF_WANTNUKEWARNING),
+            };
+            return Native.SHFileOperationW(&op) == 0 && op.fAnyOperationsAborted == 0;
         }
     }
 

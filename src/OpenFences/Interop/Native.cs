@@ -418,7 +418,19 @@ public static unsafe partial class Native
     private static partial void SHChangeNotifyW(int eventId, uint flags, string item1, nint item2);
     /// <summary>SHChangeNotify with SHCNF_PATHW | SHCNF_FLUSH.</summary>
     public static void SHChangeNotifyPath(int eventId, string path) => SHChangeNotifyW(eventId, 0x0005 | 0x1000, path, 0);
+    /// <summary>SHChangeNotify with SHCNF_PATHW | SHCNF_FLUSHNOWAIT: delivered promptly without blocking on listeners.</summary>
+    public static void SHChangeNotifyPathNoWait(int eventId, string path) => SHChangeNotifyW(eventId, 0x0005 | 0x3000, path, 0);
     [LibraryImport("shell32.dll")] public static partial int SHGetKnownFolderPath(in Guid rfid, uint flags, nint token, out nint path);
+    [LibraryImport("shell32.dll")] public static partial int SHFileOperationW(SHFILEOPSTRUCTW* op);
+    public const uint FO_DELETE = 3;
+    // FOF_WANTNUKEWARNING: if the file cannot be recycled (bin disabled or full), ask instead of silently deleting it for good.
+    public const ushort FOF_SILENT = 0x4, FOF_NOCONFIRMATION = 0x10, FOF_ALLOWUNDO = 0x40, FOF_NOERRORUI = 0x400, FOF_WANTNUKEWARNING = 0x4000;
+
+    // ---- kernel32 file system -------------------------------------------------------------
+    /// <summary>MoveFileExW. Without MOVEFILE_COPY_ALLOWED a move across volumes fails instead of copying.</summary>
+    [LibraryImport("kernel32.dll", EntryPoint = "MoveFileExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool MoveFileEx(string from, string to, uint flags);
 
     // ---- helpers -----------------------------------------------------------------------
     public static int LoWord(nint v) => (short)((long)v & 0xFFFF);
@@ -462,4 +474,18 @@ public static unsafe partial class Native
         GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
         GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
         GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN));
+}
+
+// Natural alignment: correct for the x64 / ARM64 builds OpenFences ships (x86 Windows packs this struct to 1 byte).
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct SHFILEOPSTRUCTW
+{
+    public nint hwnd;
+    public uint wFunc;
+    public char* pFrom;
+    public char* pTo;
+    public ushort fFlags;
+    public int fAnyOperationsAborted;
+    public nint hNameMappings;
+    public char* lpszProgressTitle;
 }
