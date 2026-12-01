@@ -3,7 +3,7 @@
 An open-source, native desktop icon organizer for Windows 10/11. It groups desktop icons into
 translucent Fluent "fences" that you can roll up, scroll, snap together and peek open on hover.
 
-* Native Win32 + Direct2D. No UI framework, 0 % CPU when idle, NativeAOT-ready.
+* Native Win32 + Direct2D. No UI framework, about 0.1 % CPU when idle, NativeAOT-ready.
 * Works with Explorer's real desktop icons through documented shell APIs. No DLL injection, and it
   never moves your files.
 * When it isn't running, your desktop is a normal desktop again.

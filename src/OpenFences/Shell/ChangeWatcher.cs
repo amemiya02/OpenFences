@@ -19,19 +19,30 @@ public sealed unsafe class ChangeWatcher : IDisposable
     private readonly uint _id;
     public uint Message { get; }
 
-    public ChangeWatcher(nint hwnd, uint message)
+    public const int AllEvents = SHCNE_RENAMEITEM | SHCNE_CREATE | SHCNE_DELETE | SHCNE_MKDIR | SHCNE_RMDIR | SHCNE_UPDATEDIR
+                                 | SHCNE_UPDATEITEM | SHCNE_RENAMEFOLDER | SHCNE_ASSOCCHANGED | SHCNE_UPDATEIMAGE;
+
+    public ChangeWatcher(nint hwnd, uint message) : this(hwnd, message, null) { }
+
+    /// <param name="path">File-system folder to watch, or null for the desktop namespace root.</param>
+    public ChangeWatcher(nint hwnd, uint message, string? path)
     {
         Message = message;
-        // An empty PIDL (just the 2-byte terminator) is the desktop root.
-        nint root = System.Runtime.InteropServices.Marshal.AllocCoTaskMem(2);
-        *(ushort*)root = 0;
-        var entry = new SHChangeNotifyEntry { pidl = root, fRecursive = 0 };
-        int events = SHCNE_RENAMEITEM | SHCNE_CREATE | SHCNE_DELETE | SHCNE_MKDIR | SHCNE_RMDIR | SHCNE_UPDATEDIR
-                     | SHCNE_UPDATEITEM | SHCNE_RENAMEFOLDER | SHCNE_ASSOCCHANGED | SHCNE_UPDATEIMAGE;
+        nint pidl;
+        if (path is null)
+        {
+            // An empty PIDL (just the 2-byte terminator) is the desktop root.
+            pidl = System.Runtime.InteropServices.Marshal.AllocCoTaskMem(2);
+            *(ushort*)pidl = 0;
+        }
+        else if (Native.SHParseDisplayName(path, 0, out pidl, 0, out _) < 0) return;
+        var entry = new SHChangeNotifyEntry { pidl = pidl, fRecursive = 0 };
         _id = Native.SHChangeNotifyRegister(hwnd, SHCNRF_InterruptLevel | SHCNRF_ShellLevel | SHCNRF_NewDelivery,
-            events, message, 1, &entry);
-        Native.CoTaskMemFree(root);
+            AllEvents, message, 1, &entry);
+        Native.CoTaskMemFree(pidl);
     }
+
+    public bool IsRegistered => _id != 0;
 
     /// <summary>Decodes a notification message (NewDelivery format).</summary>
     public static ShellChange Decode(nint wParam, nint lParam)

@@ -35,7 +35,7 @@ internal sealed unsafe class FenceManager : IDisposable
     private readonly DesktopDropForwarder _extDrop;
     private Dictionary<string, DesktopItem> _index = new(StringComparer.OrdinalIgnoreCase);
     private POINT _spacing = new(76, 100);
-    private bool _parkOffscreen = true, _refreshing, _refreshAgain, _shutdown, _reattaching;
+    private bool _refreshing, _refreshAgain, _shutdown, _reattaching;
     private long _lastTick;
     private int _reattachTries;
 
@@ -75,6 +75,7 @@ internal sealed unsafe class FenceManager : IDisposable
 
         _ = UpdateWallpaperAsync();
         await RefreshAsync();
+        if (!BenchMode) Native.SetTimer(_host, TimerAudit, AuditIntervalMs, 0);
     }
 
     private static FenceModel DefaultFence()
@@ -207,57 +208,106 @@ internal sealed unsafe class FenceManager : IDisposable
 
     // ---- parking --------------------------------------------------------------------------
 
-    private POINT OffscreenPark()
+    /// <summary>
+    /// Where fenced icons are parked (list-view coordinates). Measured on Windows 11: with
+    /// auto-arrange and align-to-grid off, Explorer keeps any off-screen position indefinitely; with
+    /// align-to-grid on it snaps the icon to the nearest free cell (the bottom-right corner). So the
+    /// park point is only safe while those flags stay off, and <see cref="AuditAsync"/> enforces that.
+    /// </summary>
+    private POINT ParkPoint()
     {
         Native.GetClientRect(Desktop.ListView, out var rc);
         return new POINT(rc.Right + 4000, rc.Bottom + 4000);
     }
 
-    private POINT UnderFencePark(FenceWindow f)
-    {
-        var p = new POINT(f.Body.CenterX - _spacing.X / 2, f.Body.CenterY - _spacing.Y / 2);
-        Native.ScreenToClient(Desktop.ListView, ref p);
-        return p;
-    }
-
     private async Task ParkAsync(IReadOnlyList<(DesktopItem Item, FenceWindow Fence)> items)
     {
         if (BenchMode || _shutdown || !Desktop.IsValid || items.Count == 0) return;
-        try { await EnsureFreeLayoutAsync(); }
-        catch (Exception ex) { Log.Error("Could not switch off auto-arrange/snap; not parking", ex); return; }
-
-        // Membership may have changed while we awaited (fence removed, icon dragged out):
-        // only park what is still fenced, or a released icon could end up hidden.
-        items = items.Where(x => _fences.Contains(x.Fence) && IsFenced(x.Item.ParsingName)).ToList();
-        if (items.Count == 0 || _shutdown) return;
-
-        var moves = items.Select(x => (x.Item.Pidl, _parkOffscreen ? OffscreenPark() : UnderFencePark(x.Fence))).ToList();
-        POINT?[] actual;
-        try { actual = await _bridge.PositionAsync(moves); }
-        catch (Exception ex) { Log.Error("Parking failed", ex); return; }
-
-        bool clamped = false;
-        for (int i = 0; i < items.Count; i++)
+        if (_parking) { _parkAgain = true; return; } // the running pass re-audits when it finishes
+        _parking = true;
+        try
         {
-            if (actual[i] is not { } got) continue; // read-back failed (item vanished): not evidence of clamping
-            if (Same(got, moves[i].Item2)) _parkedAt[items[i].Item.ParsingName] = got;
-            else clamped = true;
+            for (int attempt = 1; attempt <= 3 && items.Count > 0; attempt++)
+            {
+                try { await EnsureFreeLayoutAsync(); }
+                catch (Exception ex) { Log.Error("Could not switch off auto-arrange/align; not parking", ex); return; }
+
+                // Membership may have changed while we awaited (fence removed, icon dragged out):
+                // only park what is still fenced, or a released icon could end up hidden.
+                items = items.Where(x => _fences.Contains(x.Fence) && IsFenced(x.Item.ParsingName)).ToList();
+                if (items.Count == 0 || _shutdown) return;
+
+                var park = ParkPoint();
+                var moves = items.Select(x => (x.Item.Pidl, park)).ToList();
+                POINT?[] actual;
+                try { actual = await _bridge.PositionAsync(moves); }
+                catch (Exception ex) { Log.Error("Parking failed", ex); return; }
+
+                var rejected = new List<(DesktopItem, FenceWindow)>();
+                for (int i = 0; i < items.Count; i++)
+                {
+                    if (actual[i] is not { } got) continue; // item vanished meanwhile
+                    if (Same(got, park)) _parkedAt[items[i].Item.ParsingName] = got;
+                    else rejected.Add(items[i]);
+                }
+                if (rejected.Count == 0) return;
+                // Almost always: something switched align-to-grid back on between our flag change and
+                // the move. Re-assert the flags and try again; never fall back to a visible position.
+                Log.Info($"Parking attempt {attempt}: Explorer moved {rejected.Count} icon(s) back; retrying.");
+                items = rejected;
+            }
+            if (items.Count > 0) Log.Error($"{items.Count} fenced icon(s) could not be hidden; the next audit will retry.");
         }
-
-        if (clamped && _parkOffscreen)
+        finally
         {
-            // Explorer clamped the off-screen position: hide icons beneath the (opaque) fence instead.
-            Log.Info("Off-screen parking rejected by Explorer; parking beneath fences.");
-            _parkOffscreen = false;
-            await ParkAsync(items);
+            _parking = false;
+            if (_parkAgain) { _parkAgain = false; RequestAudit(); }
         }
     }
 
-    public void RefreshParkingFor(FenceWindow f)
+    // ---- audit: keep parked icons parked --------------------------------------------------
+
+    public const nuint TimerAudit = 6;
+    private const int AuditIntervalMs = 3000;
+    private bool _parking, _parkAgain, _auditing;
+    private bool _warnedFlags;
+
+    public void RequestAudit() => Native.SetTimer(_host, TimerAudit, 50, 0);
+
+    /// <summary>
+    /// Every few seconds, verify that Explorer still has every fenced icon at the park point and that
+    /// auto-arrange/align are still off. The desktop list view raises no event when icons move
+    /// (measured), and other programs or the user can switch alignment back on, which pulls parked
+    /// icons into view. Cost: one cross-process call per fenced icon plus one for the flags.
+    /// </summary>
+    private async Task AuditAsync()
     {
-        if (_parkOffscreen) return; // off-screen parking doesn't depend on fence position
-        foreach (var it in ItemsOf(f.Model)) _parkedAt.Remove(it.ParsingName);
-        RequestRefresh();
+        if (_auditing || _parking || _shutdown || BenchMode || !Desktop.IsValid) return;
+        var fenced = _fences.SelectMany(f => ItemsOf(f.Model).Select(i => (i, f))).ToList();
+        if (fenced.Count == 0) return;
+        _auditing = true;
+        try
+        {
+            var (flags, positions) = await _bridge.AuditAsync(fenced.Select(x => x.i.Pidl).ToList());
+            const uint mask = DesktopBridge.FWF_AUTOARRANGE | DesktopBridge.FWF_SNAPTOGRID;
+            if ((flags & mask) != 0 && !_warnedFlags)
+            {
+                _warnedFlags = true; // log once per session; still re-asserted every time
+                Log.Info("Explorer's auto-arrange/align-to-grid was switched on while fences are active; switching it off again (restored on exit).");
+            }
+            var park = ParkPoint();
+            var escaped = new List<(DesktopItem, FenceWindow)>();
+            for (int i = 0; i < fenced.Count; i++)
+                if (positions[i] is { } p && !Same(p, park)) { _parkedAt.Remove(fenced[i].i.ParsingName); escaped.Add(fenced[i]); }
+            if (escaped.Count > 0)
+            {
+                Log.Info($"Audit: {escaped.Count} fenced icon(s) were visible on the desktop; hiding them again.");
+                await ParkAsync(escaped);
+            }
+            else if ((flags & mask) != 0) await EnsureFreeLayoutAsync();
+        }
+        catch (Exception ex) { Log.Error("Audit failed", ex); }
+        finally { _auditing = false; }
     }
 
     private async Task EnsureFreeLayoutAsync()
@@ -277,10 +327,25 @@ internal sealed unsafe class FenceManager : IDisposable
     private RectI WorkAreaFor(RectI r) =>
         WorkAreas.FirstOrDefault(w => w.Contains(r.CenterX, r.CenterY), WorkAreas[0]);
 
-    /// <summary>Screen slots → desktop list-view coordinates, always inside the work area.</summary>
+    /// <summary>
+    /// Screen slots → desktop list-view coordinates, always inside the work area and never on top of
+    /// an icon that is already visible on the desktop.
+    /// </summary>
     private List<(Pidl, POINT)> ToDesktopMoves(IReadOnlyList<DesktopItem> items, int originX, int originY, int cols, RectI work)
     {
-        var slots = IconSlots.Layout(originX, originY, items.Count, cols, _spacing.X, _spacing.Y, work);
+        // Visible, unmoved icons in screen coordinates (parked and fenced icons don't occupy anything).
+        var origin = new POINT(0, 0);
+        Native.ClientToScreen(Desktop.ListView, ref origin);
+        var moving = new HashSet<string>(items.Select(i => i.ParsingName), StringComparer.OrdinalIgnoreCase);
+        Native.GetClientRect(Desktop.ListView, out var rc);
+        var occupied = _index.Values
+            .Where(i => !moving.Contains(i.ParsingName) && !IsFenced(i.ParsingName)
+                        && i.Position.X < rc.Right && i.Position.Y < rc.Bottom && i.Position.X > -_spacing.X && i.Position.Y > -_spacing.Y)
+            .Select(i => (X: i.Position.X + origin.X, Y: i.Position.Y + origin.Y)).ToList();
+        int halfX = _spacing.X / 2, halfY = _spacing.Y / 2;
+        bool IsFree(int x, int y) => !occupied.Any(o => Math.Abs(o.X - x) < halfX && Math.Abs(o.Y - y) < halfY);
+
+        var slots = IconSlots.Layout(originX, originY, items.Count, cols, _spacing.X, _spacing.Y, work, IsFree);
         var result = new List<(Pidl, POINT)>(items.Count);
         for (int i = 0; i < items.Count; i++)
         {
@@ -429,9 +494,6 @@ internal sealed unsafe class FenceManager : IDisposable
         f.Dispose();
         MembershipChanged();
     }
-
-    /// <summary>True when Explorer refused off-screen parking and icons hide beneath (opaque) fences.</summary>
-    public bool ParksBeneathFences => !_parkOffscreen;
 
     public void ApplyTransparencyToAll(int percent)
     {
@@ -601,6 +663,10 @@ internal sealed unsafe class FenceManager : IDisposable
             case TimerReattach:
                 Native.KillTimer(_host, TimerReattach);
                 Reattach();
+                break;
+            case TimerAudit:
+                Native.SetTimer(_host, TimerAudit, AuditIntervalMs, 0); // (re)arm the periodic cadence
+                _ = AuditAsync();
                 break;
         }
     }

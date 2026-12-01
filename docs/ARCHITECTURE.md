@@ -63,12 +63,24 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
   → IShellBrowser.QueryActiveShellView → IFolderView2
 ```
 
-* `SelectAndPositionItems(SVSI_POSITIONITEM)` moves the real icon **off-screen** (verified on
-  Windows 11 26200: Explorer keeps it at e.g. (5920, 5080)). Every move is **read back**. If
-  Explorer ever clamps the position, the manager switches to parking icons *beneath* the opaque fence.
-* Auto-arrange and snap-to-grid are switched off while icons are parked, because both would pull
-  parked icons back into view. The original flags are persisted *before* the change
-  (`LayoutDocument.OriginalFolderFlags`) and restored on exit.
+* `SelectAndPositionItems(SVSI_POSITIONITEM)` moves the real icon **off-screen**. This was
+  measured on Windows 11 26200 with `--probe-park`. With auto-arrange and align-to-grid **off**,
+  Explorer keeps any off-screen position indefinitely: (5920,5080), (−1000,−1000) and
+  (30000,30000) all held. With align-to-grid **on**, it snaps the icon to the nearest free cell
+  instead, so (5920,5080) lands in the bottom-right row.
+* Auto-arrange and align-to-grid are therefore switched off while icons are parked. The original
+  flags are persisted *before* the change (`LayoutDocument.OriginalFolderFlags`) and restored on
+  exit.
+* **Parking is enforced, not assumed.** The user or another program can switch alignment back on
+  at any time, and the desktop list view raises no WinEvent when icons move (also measured). So a
+  **3 s audit** reads the flags and every fenced icon's position (one cross-process call each).
+  If alignment is back on, it switches it off again; any icon that escaped is parked again.
+  Measured cost: about 0.1 % of one core with 12 fenced icons. Recovery after alignment was
+  switched on externally took 1.6 s.
+* Every park is read back and retried up to three times. There is deliberately **no** "hide
+  beneath the fence" fallback: v0.1.1 had one, and it stacked icons visibly on the desktop.
+* Icons restored to the desktop (on exit, fence removal or drag-out) go into free slots only,
+  never on top of a visible icon (`IconSlots` with an occupancy test).
 * All IFolderView calls run on a **dedicated STA thread** (`DesktopBridge`). Every call is a
   cross-process round-trip into Explorer, and a busy Explorer must never stall rendering or input.
   The view is re-acquired automatically after Explorer restarts.
@@ -113,12 +125,16 @@ that posts to the host window, so UI code uses plain `await`.
 
 ## 5. Performance budget
 
-* **Idle: 0 % CPU, no timers.** Rendering happens only on change. The animation timer runs only
-  while a scroll or roll-up animation is moving, and stops as soon as it settles.
+* **Idle: about 0.1 % of one core** with fenced icons, almost all of it the 3 s parking audit, and
+  0 with no fenced icons. Rendering happens only on change. The animation timer runs only while a
+  scroll or roll-up animation is moving, and stops as soon as it settles.
 * Rendering cost scales with *visible* items: off-screen cells are culled before any draw call.
 * Saves are debounced (600 ms) and atomic (temp file + replace). Refreshes are debounced
   (200 ms) and coalesced.
-* Shell change notifications (`SHChangeNotifyRegister`) replace polling.
+* Shell change notifications (`SHChangeNotifyRegister`) drive item refreshes. Note that Explorer's
+  file-system notifications can stop working machine-wide (observed during testing, in every
+  folder, with or without OpenFences running). `--probe-notify` detects that state; restarting
+  Explorer clears it.
 
 ## 6. Where OpenFences already goes beyond Fences
 

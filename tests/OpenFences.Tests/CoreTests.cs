@@ -66,6 +66,24 @@ public class IconSlotsTests
     }
 
     [Fact]
+    public void Occupied_slots_are_skipped_so_icons_never_overlap()
+    {
+        // An existing icon sits exactly where the 2nd slot would be (like LocalSend in the bug report).
+        var occupied = new HashSet<(int, int)> { (76, 0) };
+        var slots = IconSlots.Layout(0, 0, 3, cols: 3, spX: 76, spY: 100, Work, (x, y) => !occupied.Contains((x, y)));
+        Assert.Equal([(0, 0), (152, 0), (0, 100)], slots); // skips the occupied cell, wraps within the 3 columns
+        Assert.Equal(slots.Count, slots.Distinct().Count());
+    }
+
+    [Fact]
+    public void Full_desktop_still_places_every_icon()
+    {
+        var slots = IconSlots.Layout(0, 0, 5, cols: 2, spX: 76, spY: 100, new RectI(0, 0, 200, 250), (_, _) => false);
+        Assert.Equal(5, slots.Count); // nothing free: icons still get (clamped) positions, never lost
+        Assert.All(slots, s => Assert.InRange(s.X, 0, 200 - 76));
+    }
+
+    [Fact]
     public void Overflow_continues_in_a_new_block_to_the_right()
     {
         var slots = IconSlots.Layout(0, 0, 25, cols: 2, spX: 76, spY: 100, Work); // 10 rows per block

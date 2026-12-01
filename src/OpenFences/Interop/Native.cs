@@ -356,6 +356,14 @@ public static unsafe partial class Native
     public const int IDYES = 6, IDNO = 7;
     public const uint NIF_INFO = 0x10, NIIF_INFO = 0x1, NIIF_RESPECT_QUIET_TIME = 0x80, NIN_BALLOONUSERCLICK = WM_USER + 5;
 
+    // WinEvents (out-of-context: delivered to our message loop, nothing injected into Explorer)
+    public const uint EVENT_OBJECT_CREATE = 0x8000, EVENT_OBJECT_DESTROY = 0x8001, EVENT_OBJECT_REORDER = 0x8004,
+        EVENT_OBJECT_LOCATIONCHANGE = 0x800B, WINEVENT_OUTOFCONTEXT = 0, WINEVENT_SKIPOWNPROCESS = 2;
+    [LibraryImport("user32.dll")]
+    public static partial nint SetWinEventHook(uint eventMin, uint eventMax, nint hmod,
+        delegate* unmanaged<nint, uint, nint, int, int, uint, uint, void> proc, uint pid, uint tid, uint flags);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool UnhookWinEvent(nint hook);
+
     [LibraryImport("user32.dll")] public static partial nint LoadImageW(nint inst, nint name, uint type, int cx, int cy, uint flags);
 
     // ---- gdi32 -------------------------------------------------------------------------
@@ -406,6 +414,10 @@ public static unsafe partial class Native
     [LibraryImport("shell32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SHChangeNotifyDeregister(uint id);
     [LibraryImport("shell32.dll")] public static partial nint SHChangeNotification_Lock(nint hChange, uint procId, out nint* pppidl, out int lEvent);
     [LibraryImport("shell32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SHChangeNotification_Unlock(nint hLock);
+    [LibraryImport("shell32.dll", EntryPoint = "SHChangeNotify", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial void SHChangeNotifyW(int eventId, uint flags, string item1, nint item2);
+    /// <summary>SHChangeNotify with SHCNF_PATHW | SHCNF_FLUSH.</summary>
+    public static void SHChangeNotifyPath(int eventId, string path) => SHChangeNotifyW(eventId, 0x0005 | 0x1000, path, 0);
     [LibraryImport("shell32.dll")] public static partial int SHGetKnownFolderPath(in Guid rfid, uint flags, nint token, out nint path);
 
     // ---- helpers -----------------------------------------------------------------------

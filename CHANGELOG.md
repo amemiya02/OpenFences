@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-01
+
+### Fixed
+- **Fenced icons could reappear on the desktop.** If *Align icons to grid* or *Auto arrange* was
+  switched back on while fences were active (by you, or by another program), Explorer snapped the
+  hidden icons into the bottom-right corner of the desktop and they stayed there. OpenFences now
+  checks every 3 seconds: it switches alignment off again and re-hides any icon that escaped,
+  usually within 2 seconds. Your original setting is still restored on exit.
+- **Icons could be stacked on top of each other.** When parking failed once, v0.1.1 permanently
+  switched to hiding icons "beneath the fence". That fallback could pile several icons onto one
+  spot of the desktop. It has been removed. Parking is now retried and enforced instead.
+- **Restored icons could land on top of other icons.** Icons put back on the desktop (on exit,
+  removing a fence, or dragging out) now only go into free spots.
+
+### Added
+- **Diagnostics.**
+  - `--probe-park` shows how Explorer treats icon positions.
+  - `--probe-notify` checks whether Windows file-change notifications are working.
+  - `--probe-flags` toggles align-to-grid / auto-arrange.
+
+### Notes
+- While testing, Windows' own file-change notifications stopped working machine-wide: new files
+  didn't appear on the desktop, or in any folder, until a refresh. This happened with OpenFences
+  not running too, and restarting Explorer clears it. `OpenFences.exe --probe-notify` reports
+  whether your machine is in that state.
+
 ## [0.1.1] - 2026-12-01
 
 ### Fixed
@@ -85,5 +111,6 @@ First public preview.
 - After Explorer restarts, fences reattach automatically, but this path has had less real-world
   testing than the others.
 
+[0.1.2]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.2
 [0.1.1]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.1
 [0.1.0]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.0

@@ -240,14 +240,12 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
 
     /// <summary>
     /// Background opacity from the fence's transparency. Hovering a very transparent fence reveals it
-    /// a little so its edges can be found. If Explorer forced icons to be parked *beneath* fences,
-    /// fences stay opaque, otherwise the parked icons would show through.
+    /// a little so its edges can be found.
     /// </summary>
     private float BackgroundOpacity
     {
         get
         {
-            if (_mgr.ParksBeneathFences) return 1f;
             float a = Math.Max(0.02f, 1f - FenceModel.ClampTransparency(Model.Transparency) / 100f);
             return _hoverInside || _dropIndex >= 0 || _drag is DragMode.Moving or DragMode.Resizing ? MathF.Max(a, 0.35f) : a;
         }
@@ -614,7 +612,6 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
     {
         _mgr.CapturePlacement(this);
         _mgr.ScheduleSave();
-        _mgr.RefreshParkingFor(this);
     }
 
     private void OnDoubleClick(nint l)

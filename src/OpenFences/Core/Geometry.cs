@@ -131,21 +131,39 @@ public readonly record struct FenceGrid(float CellW, float CellH, float ContentW
 /// </summary>
 public static class IconSlots
 {
-    public static List<(int X, int Y)> Layout(int originX, int originY, int count, int cols, int spX, int spY, RectI work)
+    /// <param name="isFree">
+    /// Optional occupancy test for a candidate slot (top-left, screen pixels). Occupied slots are
+    /// skipped so restored icons never land on top of existing ones; if the work area runs out of
+    /// free slots the remaining icons take the clamped positions anyway.
+    /// </param>
+    public static List<(int X, int Y)> Layout(int originX, int originY, int count, int cols, int spX, int spY, RectI work,
+        Func<int, int, bool>? isFree = null)
     {
         cols = Math.Max(1, cols);
         spX = Math.Max(1, spX); spY = Math.Max(1, spY);
         int ox = Math.Clamp(originX, work.X, Math.Max(work.X, work.Right - spX));
         int oy = Math.Clamp(originY, work.Y, Math.Max(work.Y, work.Bottom - spY));
         int rowsPerBlock = Math.Max(1, (work.Bottom - oy) / spY);
+        int maxX = Math.Max(work.X, work.Right - spX), maxY = Math.Max(work.Y, work.Bottom - spY);
+        // Enough candidates to cover the whole work area once, plus the requested count.
+        int budget = count + (work.W / spX + 2) * (work.H / spY + 2);
         var result = new List<(int, int)>(count);
-        for (int i = 0; i < count; i++)
+        var taken = new HashSet<(int, int)>();
+        var overflow = new List<(int, int)>();
+        for (int i = 0; result.Count < count && i < budget; i++)
         {
             int block = i / (cols * rowsPerBlock), inBlock = i % (cols * rowsPerBlock);
             int x = ox + (block * cols + inBlock % cols) * spX;
             int y = oy + inBlock / cols * spY;
-            result.Add((Math.Clamp(x, work.X, Math.Max(work.X, work.Right - spX)), Math.Clamp(y, work.Y, Math.Max(work.Y, work.Bottom - spY))));
+            bool offRight = x > maxX;
+            var slot = (Math.Clamp(x, work.X, maxX), Math.Clamp(y, work.Y, maxY));
+            if (isFree is null) { result.Add(slot); continue; }
+            if (offRight) { overflow.Add(slot); continue; }  // past the right edge: only if nothing else fits
+            if (taken.Contains(slot) || !isFree(slot.Item1, slot.Item2)) continue;
+            taken.Add(slot);
+            result.Add(slot);
         }
+        for (int i = 0; result.Count < count; i++) result.Add(overflow.Count > 0 ? overflow[i % overflow.Count] : (ox, oy));
         return result;
     }
 }

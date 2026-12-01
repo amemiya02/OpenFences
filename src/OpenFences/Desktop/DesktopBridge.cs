@@ -148,6 +148,22 @@ public sealed class DesktopBridge : IDisposable
         }
     }));
 
+    /// <summary>
+    /// Cheap health check for parked icons: Explorer's folder flags plus the current position of
+    /// each given item (null where the item no longer exists). One cross-process call per item.
+    /// </summary>
+    public Task<(uint Flags, POINT?[] Positions)> AuditAsync(IReadOnlyList<Pidl> pidls) => InvokeAsync(() => WithView(view =>
+    {
+        Native.ThrowIfFailed(view.GetCurrentFolderFlags(out uint flags));
+        var pos = new POINT?[pidls.Count];
+        for (int i = 0; i < pidls.Count; i++)
+        {
+            using var pin = pidls[i].Pin();
+            pos[i] = view.GetItemPosition(pin.Ptr, out POINT p) >= 0 ? p : null;
+        }
+        return (flags, pos);
+    }));
+
     /// <summary>Sets folder flags (masked) and returns the previous flags. Throws unless the change is verified.</summary>
     public Task<uint> SetFolderFlagsAsync(uint mask, uint flags) => InvokeAsync(() => WithView(view =>
     {

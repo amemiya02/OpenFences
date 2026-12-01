@@ -27,6 +27,9 @@ internal sealed unsafe class AppHost : Win32Window
         if (args.Contains("--diagnose")) return Diagnostics.Run();
         if (args.Length > 0 && args[0] == "--probe-drop") return Diagnostics.ProbeDrop(args.Skip(1));
         if (args.Contains("--update-now")) return UpdateNow();
+        if (args.Length > 1 && args[0] == "--probe-park") return Diagnostics.ProbePark(args[1..]);
+        if (args.Contains("--probe-notify")) return Diagnostics.ProbeNotify();
+        if (args.Length > 1 && args[0] == "--probe-flags") return Diagnostics.ProbeFlags(args[1]);
         var host = new AppHost();
         try
         {
