@@ -11,7 +11,7 @@ internal static class Program
         // These modes never park icons, change Explorer settings or save the layout, so they may run
         // next to a live instance.
         if (args.Contains("--diagnose") || args.Contains("--bench") || args.Contains("--update-now")
-            || (args.Length > 0 && args[0] is "--probe-drop" or "--probe-park" or "--probe-notify" or "--probe-flags"))
+            || (args.Length > 0 && args[0] is "--probe-drop" or "--probe-park" or "--probe-notify" or "--probe-flags" or "--probe-refresh"))
             return AppHost.Run(args);
         Updater.CompleteUpdate(args); // no-op unless started by the updater
         using var single = new Mutex(true, @"Local\OpenFences.SingleInstance", out bool first);

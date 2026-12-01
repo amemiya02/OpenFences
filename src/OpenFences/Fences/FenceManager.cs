@@ -75,7 +75,11 @@ internal sealed unsafe class FenceManager : IDisposable
 
         _ = UpdateWallpaperAsync();
         await RefreshAsync();
-        if (!BenchMode) Native.SetTimer(_host, TimerAudit, AuditIntervalMs, 0);
+        if (!BenchMode)
+        {
+            Native.SetTimer(_host, TimerAudit, AuditIntervalMs, 0);
+            HookDesktopChanges();
+        }
     }
 
     private static FenceModel DefaultFence()
@@ -263,6 +267,40 @@ internal sealed unsafe class FenceManager : IDisposable
             _parking = false;
             if (_parkAgain) { _parkAgain = false; RequestAudit(); }
         }
+    }
+
+    // ---- desktop refresh detection ------------------------------------------------------------
+
+    public const nuint TimerDesktopChanged = 7;
+    private const int DesktopChangedSettleMs = 120;
+    private nint _winEventHook;
+    private static nint s_hookedListView, s_hookHost;
+
+    /// <summary>
+    /// A desktop refresh (F5, or one Explorer performs itself) moves every off-screen icon back into
+    /// view, whatever the alignment settings (measured with --probe-park). While rebuilding, the
+    /// desktop list view raises a burst of accessibility events (CREATE ×n, DESTROY, REORDER).
+    /// An out-of-context WinEvent hook (nothing is injected into Explorer) turns that burst into an
+    /// immediate refresh + re-park, so escaped icons are hidden again within a fraction of a second.
+    /// </summary>
+    private unsafe void HookDesktopChanges()
+    {
+        if (_winEventHook != 0) { Native.UnhookWinEvent(_winEventHook); _winEventHook = 0; }
+        if (!Desktop.IsValid) return;
+        uint tid = Native.GetWindowThreadProcessId(Desktop.ListView, out uint pid);
+        s_hookedListView = Desktop.ListView;
+        s_hookHost = _host;
+        _winEventHook = Native.SetWinEventHook(Native.EVENT_OBJECT_CREATE, Native.EVENT_OBJECT_REORDER, 0,
+            &OnDesktopWinEvent, pid, tid, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
+        if (_winEventHook == 0) Log.Error("Could not watch the desktop for refreshes; relying on the periodic check.");
+    }
+
+    [UnmanagedCallersOnly]
+    private static void OnDesktopWinEvent(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint thread, uint time)
+    {
+        // Runs on our UI thread (out-of-context hooks are delivered through our message loop).
+        // Re-arming the same timer id debounces the whole burst into one refresh.
+        if (hwnd == s_hookedListView) Native.SetTimer(s_hookHost, TimerDesktopChanged, DesktopChangedSettleMs, 0);
     }
 
     // ---- audit: keep parked icons parked --------------------------------------------------
@@ -535,6 +573,7 @@ internal sealed unsafe class FenceManager : IDisposable
         }
         finally { _reattaching = false; }
         Native.KillTimer(_host, TimerReattach);
+        if (!BenchMode && Desktop.ListView != s_hookedListView) HookDesktopChanges(); // new Explorer, new list view
         if (!any) return;
         _parkedAt.Clear(); // a fresh Explorer re-lays out icons
         RequestRefresh();
@@ -668,6 +707,11 @@ internal sealed unsafe class FenceManager : IDisposable
                 Native.SetTimer(_host, TimerAudit, AuditIntervalMs, 0); // (re)arm the periodic cadence
                 _ = AuditAsync();
                 break;
+            case TimerDesktopChanged:
+                // Explorer rebuilt the desktop view: pick up new/removed items and re-park escapees.
+                Native.KillTimer(_host, TimerDesktopChanged);
+                _ = RefreshAsync();
+                break;
         }
     }
 
@@ -716,6 +760,7 @@ internal sealed unsafe class FenceManager : IDisposable
     {
         if (_shutdown) return;
         _shutdown = true;
+        if (_winEventHook != 0) { Native.UnhookWinEvent(_winEventHook); _winEventHook = 0; }
         SaveNow();
 
         var moves = new List<(Pidl, POINT)>();

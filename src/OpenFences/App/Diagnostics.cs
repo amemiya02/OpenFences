@@ -93,7 +93,7 @@ internal static class Diagnostics
         Interop.Native.SHChangeNotifyPath(0x2 /*SHCNE_CREATE*/, name);
         s_probeListView = h.ListView;
         Interop.Native.GetWindowThreadProcessId(h.ListView, out uint explorerPid);
-        nint hook = Interop.Native.SetWinEventHook(Interop.Native.EVENT_OBJECT_CREATE, Interop.Native.EVENT_OBJECT_LOCATIONCHANGE, 0,
+        nint hook = Interop.Native.SetWinEventHook(0x0001 /*EVENT_MIN*/, 0x7FFFFFFF /*EVENT_MAX*/, 0,
             &ProbeWinEvent, explorerPid, 0, Interop.Native.WINEVENT_OUTOFCONTEXT);
         sb.AppendLine($"winevent hook installed: {hook != 0}");
         var item = snap.Items.FirstOrDefault(i => i.ParsingName.Equals(name, StringComparison.OrdinalIgnoreCase));
@@ -111,6 +111,17 @@ internal static class Diagnostics
         sb.AppendLine($"auto-arrange/snap switched off for the probe (were 0x{oldFlags & mask:X})");
         foreach (var spec in args.Skip(1))
         {
+            if (spec == "refresh")
+            {
+                // What a desktop refresh (F5) does to a parked icon, and which events it raises.
+                s_listViewEvents.Clear();
+                Interop.Native.PostMessageW(h.DefView, Interop.Native.WM_COMMAND, 0x7103, 0);
+                Interop.Native.PumpFor(2500);
+                var after = bridge.SnapshotAsync().GetAwaiter().GetResult().Items.First(i => i.ParsingName.Equals(name, StringComparison.OrdinalIgnoreCase)).Position;
+                sb.AppendLine($"after desktop refresh: position={after}  listview events: " +
+                    string.Join(", ", s_listViewEvents.GroupBy(e => e).Select(g => $"0x{g.Key:X4}×{g.Count()}")));
+                continue;
+            }
             var parts = spec.Split(',');
             var target = new Interop.POINT(int.Parse(parts[0]), int.Parse(parts[1]));
             s_locationEvents = 0;
@@ -136,6 +147,46 @@ internal static class Diagnostics
     }
 
     /// <summary>
+    /// `--probe-refresh &lt;layout.json&gt; [count]`: refreshes the desktop (like F5) several times while
+    /// sampling the fenced icons' positions every 25 ms, and reports for each refresh how many
+    /// fenced icons became visible and for how long. Run while OpenFences is active.
+    /// </summary>
+    public static int ProbeRefresh(string layoutPath, int count)
+    {
+        var sb = new StringBuilder();
+        var doc = new Model.LayoutStore(layoutPath).Load();
+        var names = doc.Fences.SelectMany(f => f.Items).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        using var bridge = new Desktop.DesktopBridge();
+        var h = Desktop.DesktopWindows.Find();
+        Interop.Native.GetClientRect(h.ListView, out var rc);
+        var pidls = bridge.SnapshotAsync().GetAwaiter().GetResult().Items.Where(i => names.Contains(i.ParsingName)).Select(i => i.Pidl).ToList();
+        sb.AppendLine($"watching {pidls.Count} fenced icons");
+        int Visible() => bridge.AuditAsync(pidls).GetAwaiter().GetResult().Positions
+            .Count(p => p is { } q && q.X < rc.Right && q.Y < rc.Bottom && q.X > -100 && q.Y > -100);
+        sb.AppendLine($"before: {Visible()} visible");
+        for (int r = 1; r <= count; r++)
+        {
+            Interop.Native.PostMessageW(h.DefView, Interop.Native.WM_COMMAND, 0x7103, 0);
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            int max = 0; long firstSeen = -1, lastSeen = -1;
+            while (sw.ElapsedMilliseconds < 5000)
+            {
+                int v = Visible();
+                if (v > 0) { if (firstSeen < 0) firstSeen = sw.ElapsedMilliseconds; lastSeen = sw.ElapsedMilliseconds; max = Math.Max(max, v); }
+                else if (firstSeen >= 0 && sw.ElapsedMilliseconds - lastSeen > 1000) break;
+                Interop.Native.PumpFor(25);
+            }
+            sb.AppendLine(max == 0
+                ? $"refresh {r}: no fenced icon ever visible"
+                : $"refresh {r}: up to {max} fenced icons visible, from +{firstSeen} ms to +{lastSeen} ms ({lastSeen - firstSeen + 25} ms on screen)");
+            Interop.Native.PumpFor(1500);
+        }
+        sb.AppendLine($"after: {Visible()} visible");
+        File.WriteAllText(AppPaths.File("probe-refresh.txt"), sb.ToString());
+        return 0;
+    }
+
+    /// <summary>
     /// `--probe-flags snap|arrange|off`: switches Explorer's desktop align-to-grid / auto-arrange
     /// (exactly what View → Align icons to grid does), to reproduce what users and other programs do.
     /// </summary>
@@ -151,11 +202,13 @@ internal static class Diagnostics
 
     private static nint s_probeListView;
     private static int s_locationEvents, s_allEvents, s_anyLocation;
+    private static readonly List<uint> s_listViewEvents = [];
 
     [System.Runtime.InteropServices.UnmanagedCallersOnly]
     private static void ProbeWinEvent(nint hook, uint ev, nint hwnd, int idObject, int idChild, uint thread, uint time)
     {
         s_allEvents++;
+        if (hwnd == s_probeListView) s_listViewEvents.Add(ev);
         if (ev == Interop.Native.EVENT_OBJECT_LOCATIONCHANGE) s_anyLocation++;
         if (hwnd == s_probeListView && ev == Interop.Native.EVENT_OBJECT_LOCATIONCHANGE) s_locationEvents++;
     }

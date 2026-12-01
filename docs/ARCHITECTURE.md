@@ -71,8 +71,13 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
 * Auto-arrange and align-to-grid are therefore switched off while icons are parked. The original
   flags are persisted *before* the change (`LayoutDocument.OriginalFolderFlags`) and restored on
   exit.
+* **A desktop refresh (F5, or one Explorer does itself) moves every off-screen icon back into
+  view**, whatever the flags (measured). The list view raises a burst of WinEvents while it
+  rebuilds (CREATE ×n, DESTROY, REORDER). An out-of-context `SetWinEventHook`, filtered to the
+  desktop list view and debounced by 120 ms, triggers an immediate refresh and re-park. Measured
+  over three refreshes on a 12-icon fence: icons were visible for 126–229 ms.
 * **Parking is enforced, not assumed.** The user or another program can switch alignment back on
-  at any time, and the desktop list view raises no WinEvent when icons move (also measured). So a
+  at any time, and moving an icon raises no WinEvent (also measured). So, as a safety net, a
   **3 s audit** reads the flags and every fenced icon's position (one cross-process call each).
   If alignment is back on, it switches it off again; any icon that escaped is parked again.
   Measured cost: about 0.1 % of one core with 12 fenced icons. Recovery after alignment was

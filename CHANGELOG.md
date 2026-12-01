@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.3] - 2026-12-01
+
+### Fixed
+- **Fenced icons reappeared on the desktop (bottom-right row) after a desktop refresh**, so they
+  showed up both in the fence and on the desktop. Every desktop refresh (F5, or one Explorer does
+  by itself) moves hidden icons back into view, whatever the alignment settings. OpenFences now
+  notices the refresh as it happens and hides the icons again within about 0.2 s. Before, they
+  stayed visible. The desktop view raises accessibility events while it rebuilds, and OpenFences
+  watches for them from outside Explorer; nothing is injected.
+
+  Measured on a real 12-icon fence over three refreshes:
+  - v0.1.1: icons stayed visible until restart
+  - v0.1.3: visible for 126–229 ms
+- New desktop files are picked up right after a refresh, even when Windows' file-change
+  notifications aren't working.
+
+### Added
+- `--probe-refresh <layout.json>` measures how long fenced icons are visible after desktop
+  refreshes.
+
 ## [0.1.2] - 2026-12-01
 
 ### Fixed
@@ -111,6 +131,7 @@ First public preview.
 - After Explorer restarts, fences reattach automatically, but this path has had less real-world
   testing than the others.
 
+[0.1.3]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.3
 [0.1.2]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.2
 [0.1.1]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.1
 [0.1.0]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.0

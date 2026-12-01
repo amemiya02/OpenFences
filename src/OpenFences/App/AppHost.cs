@@ -30,6 +30,7 @@ internal sealed unsafe class AppHost : Win32Window
         if (args.Length > 1 && args[0] == "--probe-park") return Diagnostics.ProbePark(args[1..]);
         if (args.Contains("--probe-notify")) return Diagnostics.ProbeNotify();
         if (args.Length > 1 && args[0] == "--probe-flags") return Diagnostics.ProbeFlags(args[1]);
+        if (args.Length > 1 && args[0] == "--probe-refresh") return Diagnostics.ProbeRefresh(args[1], args.Length > 2 ? int.Parse(args[2]) : 3);
         var host = new AppHost();
         try
         {
