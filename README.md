@@ -18,7 +18,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design.
    [Releases](https://github.com/amemiya02/OpenFences/releases/latest).
 2. Unzip it anywhere, for example `%LOCALAPPDATA%\Programs\OpenFences`, and run `OpenFences.exe`.
    It is a single native executable, so no .NET installation is needed.
-3. Optionally, turn on tray icon → **Start with Windows**.
+3. Optionally, turn on tray icon → **Start with Windows**. This registers a sign-in task (no admin
+   rights needed), so OpenFences starts as soon as you sign in, not at the end of Windows' startup
+   queue. Turn it off there before deleting OpenFences.
 
 **Updates.** OpenFences checks GitHub Releases at most once a day. Turn this off with tray →
 *Check for updates automatically*, or check by hand with tray → *Check for updates*. Updates are

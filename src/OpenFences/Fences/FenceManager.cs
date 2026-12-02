@@ -80,12 +80,47 @@ internal sealed unsafe class FenceManager : IDisposable
 
     // ---- startup --------------------------------------------------------------------------
 
+    /// <summary>Milliseconds since this process started (startup timing in the log).</summary>
+    private static readonly DateTime s_processStart = Process.GetCurrentProcess().StartTime;
+    private static long SinceProcessStart() => (long)(DateTime.Now - s_processStart).TotalMilliseconds;
+
+    private string _startupTiming = "";
+    private bool _iconsReadyLogged, _desktopRead, _snapshotOk;
+    private int _iconsOutstanding, _iconsRequested, _iconsFromCache;
+    private long _lastCacheHitAt, _startedAt = Environment.TickCount64;
+    private IconCache? _iconCache;
+
+    /// <summary>One log line per start: when the fences were complete (desktop read, every icon loaded).</summary>
+    private void LogStartupIfComplete()
+    {
+        if (_iconsReadyLogged || !_desktopRead || _iconsOutstanding > 0) return;
+        bool anyItems = _fences.Any(f => ItemsOf(f.Model).Count > 0);
+        if (anyItems && _iconsRequested == 0) return; // first render hasn't asked for icons yet
+        _iconsReadyLogged = true; // also ends first paint: from now on the icon cache is not consulted
+        string cached = _iconsFromCache > 0 ? $"{_iconsFromCache} icons from cache +{_lastCacheHitAt} ms, " : "";
+        Log.Info($"Startup: {_startupTiming}, {cached}all {_iconsRequested} icons fresh +{SinceProcessStart()} ms.");
+        if (anyItems) SaveIconCache(background: true); // never replace a good cache with an empty one
+    }
+
+    /// <summary>Persists the icons the fences show now (first paint of the next start).</summary>
+    private void SaveIconCache(bool background)
+    {
+        if (_iconCache is null) return;
+        var fenced = new HashSet<string>(Document.Fences.SelectMany(m => m.Items), StringComparer.OrdinalIgnoreCase);
+        var icons = Renderer.IconPixels(fenced.Contains);
+        if (icons.Count == 0) return;
+        var cache = _iconCache;
+        if (background) _ = Task.Run(() => cache.Save(icons));
+        else cache.Save(icons);
+    }
+
     public async Task StartAsync()
     {
-        Desktop = DesktopWindows.Find();
-        if (!Desktop.IsValid) Log.Error("Desktop view not found; fences will run as standalone windows.");
+        _startupTiming = $"main +{SinceProcessStart()} ms";
+        // Storage first: it needs no desktop, and a sign-out during the waits below must find it.
         if (!BenchMode)
         {
+            _iconCache = IconCache.Load(AppPaths.File("iconcache.bin"));
             _storage = DesktopStorage.Create();
             if (_storage is not null)
             {
@@ -96,17 +131,47 @@ internal sealed unsafe class FenceManager : IDisposable
             }
         }
 
+        // Started by the sign-in task, OpenFences can be up before Explorer has created the desktop.
+        Desktop = DesktopWindows.Find();
+        var waited = Stopwatch.StartNew();
+        while (!Desktop.IsValid && waited.ElapsedMilliseconds < 90_000 && !_shutdown)
+        {
+            await Task.Delay(250);
+            Desktop = DesktopWindows.Find();
+        }
+        if (_shutdown) return; // signed out (or exited) while waiting
+        if (waited.ElapsedMilliseconds > 300) _startupTiming += $", waited {waited.ElapsedMilliseconds} ms for the desktop";
+        if (!Desktop.IsValid) Log.Error("Desktop view not found; fences will run as standalone windows.");
+
         if (Document.Fences.Count == 0) Document.Fences.Add(DefaultFence());
         var monitors = Monitors();
         foreach (var m in Document.Fences) _fences.Add(new FenceWindow(this, m, RestoreBody(m, monitors)));
+        _startupTiming += $", fence windows +{SinceProcessStart()} ms";
+
+        // Stored items need no answer from Explorer: show them (with cached icons) right away.
+        RescanStorage();
+        foreach (var f in _fences) f.OnItemsChanged();
+        if (_stored.Count > 0) _startupTiming += $", {_stored.Count} stored items shown +{SinceProcessStart()} ms";
 
         _ = UpdateWallpaperAsync();
+        var sw = Stopwatch.StartNew();
+        // Right after sign-in Explorer may not answer yet (its shell windows register late): retry.
         await RefreshAsync();
+        while (!_snapshotOk && sw.ElapsedMilliseconds < 60_000 && !_shutdown)
+        {
+            await Task.Delay(500);
+            await RefreshAsync();
+        }
+        if (_shutdown) return;
+        if (!_snapshotOk) Log.Error("Explorer's desktop did not answer within 60 s; retrying on the next change.");
+        _startupTiming += $", desktop read +{SinceProcessStart()} ms (Explorer answered in {sw.ElapsedMilliseconds} ms, {_index.Count} desktop + {_stored.Count} stored items)";
+        _desktopRead = true;
         if (!BenchMode)
         {
             Native.SetTimer(_host, TimerAudit, AuditIntervalMs, 0);
             HookDesktopChanges();
         }
+        LogStartupIfComplete();
         if (Environment.GetEnvironmentVariable("OPENFENCES_TEST_DROP") is { Length: > 0 } testPath)
             _ = SelfTestDropAsync(testPath);
     }
@@ -200,8 +265,12 @@ internal sealed unsafe class FenceManager : IDisposable
             {
                 _refreshAgain = false;
                 DesktopSnapshot snap;
-                try { snap = await _bridge.SnapshotAsync(); }
-                catch (Exception ex) { Log.Error("Desktop snapshot failed", ex); return; }
+                try { snap = await _bridge.SnapshotAsync(); _snapshotOk = true; }
+                catch (Exception ex)
+                {
+                    if (_desktopRead) Log.Error("Desktop snapshot failed", ex); // during start-up: retried
+                    return;
+                }
 
                 var index = new Dictionary<string, DesktopItem>(StringComparer.OrdinalIgnoreCase);
                 foreach (var it in snap.Items) index.TryAdd(it.ParsingName, it);
@@ -537,6 +606,7 @@ internal sealed unsafe class FenceManager : IDisposable
     private async Task RestoreFlagsIfUnneededAsync()
     {
         if (Document.OriginalFolderFlags is not uint flags || _parking || _restoringFlags || _shutdown || BenchMode || !Desktop.IsValid) return;
+        if (Environment.TickCount64 - _startedAt < 15_000) return; // the first desktop snapshots after sign-in can be incomplete
         if (FencedOnDesktop().Count > 0) return;
         _restoringFlags = true;
         try
@@ -1027,12 +1097,23 @@ internal sealed unsafe class FenceManager : IDisposable
         var bmp = Renderer.Icon(item.ParsingName, size);
         if (bmp is not null || !_iconPending.Add((item.ParsingName, size))) return bmp;
         string key = item.ParsingName;
+        // Paint last session's icon right away; the fresh extraction below replaces it.
+        if (!_iconsReadyLogged && _iconCache?.Get(key, size) is { } cached)
+        {
+            Renderer.AddIcon(key, size, cached);
+            bmp = Renderer.Icon(key, size);
+            _iconsFromCache++;
+            _lastCacheHitAt = SinceProcessStart();
+        }
+        _iconsOutstanding++; _iconsRequested++;
         _icons.Request(item.Pidl, size, px =>
         {
             if (px is not null) Renderer.AddIcon(key, size, px);
+            _iconsOutstanding--;
             InvalidateAll();
+            LogStartupIfComplete();
         });
-        return null;
+        return bmp;
     }
 
     public void InvalidateAll() => Native.SetTimer(_host, TimerRender, 10, 0);
@@ -1145,7 +1226,11 @@ internal sealed unsafe class FenceManager : IDisposable
 
         var slots = _fences.Select(f => (f.Model, SlotsOf(f))).ToList();
         List<string> stuck = [];
-        if (keepStored) Log.Info("Session ending: fenced items stay in the storage folder until the next start.");
+        if (keepStored)
+        {
+            Log.Info("Session ending: fenced items stay in the storage folder until the next start.");
+            if (_storage is not null && _storage.List().Count > 0) AutoStart.ScheduleStorageRestore("fenced files kept in storage over sign-out");
+        }
         else stuck = UnstoreAll();
         _stuckAtSessionEnd = sessionEnding && stuck.Count > 0;
         SaveNow(); // fence entries now name desktop paths again: persist before anything else can fail
@@ -1157,6 +1242,7 @@ internal sealed unsafe class FenceManager : IDisposable
 
         RestoreDesktop(slots);
         SaveNow();
+        try { SaveIconCache(background: false); } catch (Exception ex) { Log.Error("Saving the icon cache failed", ex); }
 
         if (stuck.Count > 0 && !sessionEnding && _storage is not null)
             Native.MessageBoxW(0,
@@ -1235,7 +1321,7 @@ internal sealed unsafe class FenceManager : IDisposable
         if (!_stuckAtSessionEnd) return;
         var stuck = UnstoreAll();
         SaveNow();
-        if (stuck.Count > 0) AutoStart.ScheduleStorageRestore();
+        if (stuck.Count > 0) AutoStart.ScheduleStorageRestore("files still in use at sign-out");
     }
 
 
@@ -1253,7 +1339,7 @@ internal sealed unsafe class FenceManager : IDisposable
         catch (Exception ex) { Log.Error("Emergency restore: reading fence geometry failed", ex); }
         try
         {
-            if (UnstoreAll().Count > 0 && !AutoStart.WillRunAtSignIn) AutoStart.ScheduleStorageRestore();
+            if (UnstoreAll().Count > 0) AutoStart.ScheduleStorageRestore("files still in use after a crash");
         }
         catch (Exception ex) { Log.Error("Emergency restore: moving stored items back failed", ex); }
         try { SaveNow(); } catch (Exception ex) { Log.Error("Emergency restore: saving failed", ex); }

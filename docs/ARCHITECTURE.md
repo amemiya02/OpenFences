@@ -72,8 +72,8 @@ Since 0.1.4, a fenced **file** leaves the Desktop folder instead.
   stored one is therefore never mistaken for it.
 * Never overwrite: a name clash in either direction picks `name (2).ext`.
 * Exit moves everything back, rewrites fence entries to desktop paths, then lays the icons out
-  where the fence was. On log-off with *Start with Windows* enabled (Run key, this exe,
-  StartupApproved not disabled, and not a Restart Manager `ENDSESSION_CLOSEAPP`), items stay
+  where the fence was. On log-off with *Start with Windows* enabled (sign-in task or legacy Run
+  key for this exe, not disabled, and not a Restart Manager `ENDSESSION_CLOSEAPP`), items stay
   stored, so there is no flash at the next sign-in.
 * A file open in another program can't be renamed. Membership only changes for items that
   really moved, so nothing is ever left stored without a fence entry. At log-off a stuck file is
@@ -173,13 +173,22 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
 |---|---|---|
 | UI | STA (OLE) | message loop, all windows, D2D rendering, in-proc shell calls, drag & drop |
 | `DesktopBridge` | STA | every IFolderView2 call (cross-process into Explorer) |
-| `IconLoader` | STA, below-normal priority | `IShellItemImageFactory` (thumbnails can be slow). LIFO queue, so visible icons load first |
+| `IconLoader` ×2–4 | STA, normal priority | `IShellItemImageFactory` (thumbnails can be slow). Shared LIFO queue, so visible icons load first and one slow provider doesn't block the rest |
 | `Wallpaper` | STA, below-normal priority | `IDesktopWallpaper` + WIC decode + blur |
 
 Async results come back to the UI thread through `Win32SyncContext`, a `SynchronizationContext`
 that posts to the host window, so UI code uses plain `await`.
 
 ## 5. Performance budget
+
+* **Start-up (measured, 33 fenced items, NativeAOT):** process start → fence windows 0.17 s →
+  stored items with cached icons painted 0.27 s → Explorer's desktop read 0.30 s → all icons
+  re-extracted 0.55 s. Stored items and the icon cache (`iconcache.bin`) need no answer from
+  Explorer, so the fences are complete even while Explorer is still busy after sign-in.
+* **Start with Windows is a sign-in task**, not a Run entry. Explorer launches Run entries late and
+  serially (measured: 37 s after the desktop appeared, 11th of 12 user entries). A per-user
+  `LogonTrigger` task starts at once and needs no admin rights. Because it can run before
+  Explorer has a desktop, start-up waits for the desktop window and retries the first snapshot.
 
 * **Idle: about 0.1 % of one core** with fenced icons, almost all of it the 3 s parking audit, and
   0 with no fenced icons. Rendering happens only on change. The animation timer runs only while a

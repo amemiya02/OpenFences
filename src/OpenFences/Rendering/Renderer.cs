@@ -149,6 +149,10 @@ public sealed class Renderer : IDisposable
         if (_icons.Remove((key, size), out var old)) old.Dispose();
     }
 
+    /// <summary>Decoded icons whose key passes <paramref name="keep"/> (for the on-disk icon cache).</summary>
+    public List<(string Name, int Size, IconPixels Px)> IconPixels(Func<string, bool> keep) =>
+        _iconPixels.Where(kv => keep(kv.Key.Item1)).Select(kv => (kv.Key.Item1, kv.Key.Item2, kv.Value)).ToList();
+
     public void ForgetIcon(string key)
     {
         foreach (var k in _iconPixels.Keys.Where(k => k.Item1 == key).ToList())

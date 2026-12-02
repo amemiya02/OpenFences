@@ -18,14 +18,22 @@ public sealed class IconLoader : IDisposable
 
     private readonly BlockingCollection<(Pidl Pidl, int Size, Action<IconPixels?> Done)> _queue = new(new ConcurrentStack<(Pidl, int, Action<IconPixels?>)>());
     private readonly SynchronizationContext _ui;
-    private readonly Thread _thread;
 
+    /// <summary>
+    /// Several extraction threads: one slow provider (a shortcut whose target is on a sleeping network
+    /// drive, a big video thumbnail) no longer holds up every icon behind it. Normal priority: right
+    /// after sign-in, a below-normal thread got almost no CPU while a dozen apps were starting.
+    /// </summary>
     public IconLoader(SynchronizationContext ui)
     {
         _ui = ui;
-        _thread = new Thread(Run) { IsBackground = true, Name = "OpenFences.Icons", Priority = ThreadPriority.BelowNormal };
-        _thread.SetApartmentState(ApartmentState.STA);
-        _thread.Start();
+        int threads = Math.Clamp(Environment.ProcessorCount / 4, 2, 4);
+        for (int i = 0; i < threads; i++)
+        {
+            var t = new Thread(Run) { IsBackground = true, Name = $"OpenFences.Icons{i}" };
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+        }
     }
 
     public void Request(Pidl pidl, int size, Action<IconPixels?> done) => _queue.Add((pidl, size, done));
@@ -35,7 +43,10 @@ public sealed class IconLoader : IDisposable
         foreach (var (pidl, size, done) in _queue.GetConsumingEnumerable())
         {
             IconPixels? px = null;
+            long t0 = Environment.TickCount64;
             try { px = Load(pidl, size); } catch { /* broken shell extension: fall back to placeholder */ }
+            long ms = Environment.TickCount64 - t0;
+            if (ms > 1000) App.Log.Info($"Slow icon: {ShellOps.ParsingName(pidl)} took {ms} ms.");
             _ui.Post(_ => done(px), null);
         }
     }

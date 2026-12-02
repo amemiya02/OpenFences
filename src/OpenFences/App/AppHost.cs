@@ -48,6 +48,7 @@ internal sealed unsafe class AppHost : Win32Window
                 host._mgr?.EmergencyRestore();
             };
             _ = host.StartAsync(bench);
+            if (!bench) _ = Task.Run(AutoStart.MigrateAndCache); // off the UI thread: runs schtasks
 
             MSG msg;
             while (Native.GetMessageW(&msg, 0, 0, 0) > 0)
@@ -80,13 +81,15 @@ internal sealed unsafe class AppHost : Win32Window
             }
             // First automatic update check shortly after startup, so it never competes with it.
             Native.SetTimer(Hwnd, TimerUpdateCheck, 20_000, 0);
+            // Keep the cached Start-with-Windows state current (it decides what happens at sign-out).
+            Native.SetTimer(Hwnd, TimerAutoStart, 5 * 60 * 1000, 0);
         }
         catch (Exception ex) { Log.Error("Startup failed", ex); }
     }
 
     // ---- updates ------------------------------------------------------------------------
 
-    private const nuint TimerUpdateCheck = 50;
+    private const nuint TimerUpdateCheck = 50, TimerAutoStart = 51;
     private ReleaseInfo? _available;
     private bool _updating;
 
@@ -196,6 +199,9 @@ internal sealed unsafe class AppHost : Win32Window
                 if (_mgr.Document.CheckForUpdates && (last is null || DateTimeOffset.UtcNow - last > TimeSpan.FromHours(24)))
                     _ = CheckForUpdatesAsync(interactive: false);
                 Native.SetTimer(Hwnd, TimerUpdateCheck, 6 * 60 * 60 * 1000, 0); // re-evaluate every 6 h (long-running sessions)
+                return 0;
+            case Native.WM_TIMER when (nuint)w == TimerAutoStart:
+                _ = Task.Run(AutoStart.RefreshState);
                 return 0;
             case Native.WM_TIMER:
                 _mgr.OnTimer((nuint)w);
@@ -310,9 +316,11 @@ internal sealed unsafe class AppHost : Win32Window
                 Process.Start(new ProcessStartInfo { FileName = Path.GetDirectoryName(LayoutStore.DefaultPath)!, UseShellExecute = true });
                 break;
             case 6:
-                try { AutoStart.Set(!AutoStart.IsEnabled); }
-                catch (Exception ex) { Log.Error("Changing autostart failed", ex); }
+            {
+                bool want = !AutoStart.IsEnabled;
+                _ = Task.Run(() => AutoStart.Set(want)); // runs schtasks: never on the UI thread
                 break;
+            }
             case 7:
                 Process.Start(new ProcessStartInfo { FileName = "https://github.com/amemiya02/OpenFences", UseShellExecute = true });
                 break;
@@ -335,48 +343,3 @@ internal static class TrayIconArt
     }
 }
 
-/// <summary>"Start with Windows" via the per-user Run key (no admin rights, no scheduled task).</summary>
-internal static class AutoStart
-{
-    private const string Key = @"Software\Microsoft\Windows\CurrentVersion\Run", Name = "OpenFences";
-
-    private static string Command => $"\"{Environment.ProcessPath}\"";
-
-    public static bool IsEnabled
-    {
-        get
-        {
-            using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(Key);
-            return k?.GetValue(Name) is string v && v.Equals(Command, StringComparison.OrdinalIgnoreCase);
-        }
-    }
-
-    /// <summary>
-    /// Registered in the Run key, this very executable, and not disabled in Task Manager / Settings
-    /// (StartupApproved: an odd first byte means disabled).
-    /// </summary>
-    public static bool WillRunAtSignIn
-    {
-        get
-        {
-            if (!IsEnabled || !File.Exists(Environment.ProcessPath)) return false;
-            using var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
-            return k?.GetValue(Name) is not byte[] { Length: > 0 } state || (state[0] & 1) == 0;
-        }
-    }
-
-    /// <summary>Moves stored items back to the desktop at the next sign-in (once), without starting the UI.</summary>
-    public static void ScheduleStorageRestore()
-    {
-        using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\RunOnce");
-        k.SetValue("OpenFences restore", $"{Command} --restore-storage");
-        Log.Info("Some fenced items were still in use; scheduled moving them back to the desktop at the next sign-in.");
-    }
-
-    public static void Set(bool enabled)
-    {
-        using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(Key);
-        if (enabled) k.SetValue(Name, Command);
-        else k.DeleteValue(Name, throwOnMissingValue: false);
-    }
-}

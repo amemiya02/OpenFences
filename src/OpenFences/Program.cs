@@ -13,10 +13,18 @@ internal static class Program
         if (args.Contains("--diagnose") || args.Contains("--bench") || args.Contains("--update-now")
             || (args.Length > 0 && args[0] is "--probe-drop" or "--probe-park" or "--probe-notify" or "--probe-flags" or "--probe-refresh"))
             return AppHost.Run(args);
+        if (args.Contains("--restore-storage"))
+        {
+            // Safety net (RunOnce after a sign-out that left files in storage): give a starting
+            // OpenFences time to take over; it owns the storage folder while it runs.
+            int i = Array.IndexOf(args, "--grace");
+            if (i >= 0 && i + 1 < args.Length && int.TryParse(args[i + 1], out int grace) && grace > 0) Thread.Sleep(grace * 1000);
+            using var running = new Mutex(true, @"Local\OpenFences.SingleInstance", out bool free);
+            return free ? Fences.FenceManager.RestoreStorageOffline() : 0;
+        }
         Updater.CompleteUpdate(args); // no-op unless started by the updater
         using var single = new Mutex(true, @"Local\OpenFences.SingleInstance", out bool first);
-        if (!first) return 0; // a running instance owns the storage folder
-        if (args.Contains("--restore-storage")) return Fences.FenceManager.RestoreStorageOffline();
+        if (!first) return 0;
         return AppHost.Run(args);
     }
 }

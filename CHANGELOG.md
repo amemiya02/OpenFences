@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] - 2026-12-02
+
+### Changed
+- **Fences appear much sooner after you sign in.**
+  - *Start with Windows* now uses a sign-in task (Task Scheduler) instead of the Run key, so it no
+    longer waits in Windows' startup queue. Explorer starts Run entries late and one at a time.
+    On a machine with 18 startup entries, OpenFences was launched 37 s after the desktop appeared.
+    A sign-in task starts right away, needs no admin rights, and your existing setting is
+    migrated automatically.
+  - Fences paint last session's icons immediately, from a small cache
+    (`%LOCALAPPDATA%\OpenFences\iconcache.bin`), then refresh them in the background. Before,
+    the fences filled in while every icon was extracted again. Measured with 33 fenced items:
+    complete at 0.27 s after launch, before Explorer has even answered. Before, it took 4–10 s on
+    a cold start and 0.5 s warm.
+  - Icons are extracted on several threads at normal priority. One slow icon no longer holds up
+    the rest, and right after sign-in the work is no longer starved by other starting apps.
+- Started at sign-in, OpenFences waits for Explorer's desktop if it is up before it.
+
+### Added
+- The log records how long each start took (`Startup: …`) and any icon that took more than 1 s.
+
 ## [0.1.4] - 2026-12-01
 
 ### Changed
