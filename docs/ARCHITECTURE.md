@@ -12,8 +12,6 @@ This document records the decisions that shape the code and the invariants it mu
 | WPF | Rejected. Airspace issues with layered child windows, no AOT, and a heavier runtime for what is a handful of quads and text. |
 | C++/WinRT + Direct2D | Equivalent at runtime, but slower to evolve and harder for contributors. NativeAOT gives C# the same deployment story (one native exe, no runtime) with source-generated interop. |
 
-The full, measured C# vs C++ comparison is in [LANGUAGE-DECISION.md](LANGUAGE-DECISION.md).
-
 The UI is roughly 30 rounded rectangles, some text and some bitmaps per fence, so a retained-mode
 framework adds cost without adding anything. Everything is drawn with Direct2D/DirectWrite.
 P/Invoke uses `[LibraryImport]` and COM uses `[GeneratedComInterface]`/`[GeneratedComClass]`, so
@@ -190,8 +188,12 @@ that posts to the host window, so UI code uses plain `await`.
   `LogonTrigger` task starts at once and needs no admin rights. Because it can run before
   Explorer has a desktop, start-up waits for the desktop window and retries the first snapshot.
 
-* **Idle: about 0.1 % of one core** with fenced icons, almost all of it the 3 s parking audit, and
-  0 with no fenced icons. Rendering happens only on change. The animation timer runs only while a
+* **Idle: effectively zero** when every fenced item is stored. The 3 s audit returns at once when
+  nothing is parked; measured 0–16 ms of CPU over 30 s, with about 21–26 MB private memory.
+  With parked items (Public Desktop shortcuts, virtual items, files in use) the audit costs about
+  0.1 % of one core.
+* **Rendering** (`--bench`, software render target): 0.8 ms per frame to rasterise, about 0.4 ms
+  of managed draw calls, 120 B allocated per frame and no garbage collection. Rendering happens only on change. The animation timer runs only while a
   scroll or roll-up animation is moving, and stops as soon as it settles.
 * Rendering cost scales with *visible* items: off-screen cells are culled before any draw call.
 * Saves are debounced (600 ms) and atomic (temp file + replace). Refreshes are debounced
@@ -223,7 +225,7 @@ that posts to the host window, so UI code uses plain `await`.
 3. Rules: auto-sort new desktop items into fences by type, name pattern or date.
 4. Folder portals: a fence that mirrors any folder (`IShellFolder` enumeration + change notify).
 5. Desktop pages: swipe between whole fence layouts.
-6. Per-fence appearance: tint, opacity, title alignment. Settings window.
+6. Per-fence appearance beyond transparency (shipped in 0.1.1): tint, title alignment. Settings
+   window.
 7. DirectComposition presenter to replace `UpdateLayeredWindow` copies, for 120 Hz animation.
-8. Installer (MSIX), code signing, and win-arm64 builds. Autostart and NativeAOT release builds
-   in CI shipped in 0.1.0.
+8. Installer (MSIX), code signing, and win-arm64 builds.

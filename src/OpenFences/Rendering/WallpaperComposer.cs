@@ -62,6 +62,13 @@ public static unsafe class WallpaperComposer
                     path = dw.GetWallpaper(pid, out nint wp) >= 0 ? Native.TakeCoTaskString(wp) : null;
                 }
                 if (string.IsNullOrEmpty(path) || !File.Exists(path)) path = TranscodedWallpaper();
+                // OPENFENCES_WALLPAPER=<image>: developer aid, renders against a known wallpaper
+                // (documentation screenshots must not show the developer's own desktop).
+                if (Environment.GetEnvironmentVariable("OPENFENCES_WALLPAPER") is { Length: > 0 } demo && File.Exists(demo))
+                {
+                    path = demo;
+                    pos = WallpaperPosition.Fill;
+                }
                 if (path is null) continue;
 
                 var monitor = new RectF((mr.Left - virt.X) / (float)Scale, (mr.Top - virt.Y) / (float)Scale, mr.Width / (float)Scale, mr.Height / (float)Scale);

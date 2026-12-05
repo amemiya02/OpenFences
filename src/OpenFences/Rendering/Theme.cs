@@ -12,7 +12,13 @@ public sealed record Theme(
 {
     public static Theme Current()
     {
-        bool dark = ReadDword(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) == 0;
+        // OPENFENCES_THEME=dark|light: developer aid (documentation screenshots in both themes).
+        bool dark = Environment.GetEnvironmentVariable("OPENFENCES_THEME") switch
+        {
+            "dark" => true,
+            "light" => false,
+            _ => ReadDword(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 1) == 0,
+        };
         // AccentColor is stored as 0xAABBGGRR.
         uint abgr = (uint)ReadDword(@"Software\Microsoft\Windows\DWM", "AccentColor", unchecked((int)0xFFD47800));
         var accent = new Color4((abgr & 0xFF) / 255f, ((abgr >> 8) & 0xFF) / 255f, ((abgr >> 16) & 0xFF) / 255f, 1f);
