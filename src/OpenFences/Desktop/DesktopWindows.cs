@@ -44,4 +44,14 @@ public static unsafe class DesktopWindows
     /// <summary>True when <paramref name="hwnd"/> is the desktop icon surface (or the view hosting it).</summary>
     public static bool IsDesktopSurface(nint hwnd, in DesktopHandles h) =>
         hwnd != 0 && (hwnd == h.ListView || hwnd == h.DefView || hwnd == h.Progman);
+
+    /// <summary>
+    /// True when Explorer's desktop SysListView32 currently has an item drop-highlighted (e.g. the
+    /// Recycle Bin, a desktop folder, or an app shortcut that accepts drops).
+    /// </summary>
+    public static bool HasDropHighlightedItem(nint listView) =>
+        listView != 0
+        && Native.SendMessageTimeoutW(listView, Native.LVM_GETNEXTITEM, -1, Native.LVNI_DROPHILITED,
+            Native.SMTO_ABORTIFHUNG, 100, out nint idx) != 0
+        && idx >= 0;
 }

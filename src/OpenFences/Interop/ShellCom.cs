@@ -169,13 +169,68 @@ internal partial interface IDataObjectAsyncCapability
     [PreserveSig] int GetAsyncMode(out int pfIsOpAsync);
 }
 
+[GeneratedComInterface, Guid("0000010E-0000-0000-C000-000000000046")]
+internal unsafe partial interface IDataObjectCom
+{
+    [PreserveSig] int GetData(FORMATETC* pformatetcIn, STGMEDIUM* pmedium);
+    void _GetDataHere();
+    [PreserveSig] int QueryGetData(FORMATETC* pformatetc);
+    void _GetCanonicalFormatEtc();
+    void _SetData();
+    void _EnumFormatEtc();
+    void _DAdvise();
+    void _DUnadvise();
+    void _EnumDAdvise();
+}
+
+[GeneratedComInterface, Guid("0000010C-0000-0000-C000-000000000046")]
+internal partial interface IPersist
+{
+    void _GetClassID();
+}
+
+[GeneratedComInterface, Guid("0000010B-0000-0000-C000-000000000046")]
+internal unsafe partial interface IPersistFile : IPersist
+{
+    void _IsDirty();
+    [PreserveSig] int Load(char* pszFileName, uint dwMode);
+    [PreserveSig] int Save(char* pszFileName, int fRemember);
+    void _SaveCompleted();
+    void _GetCurFile();
+}
+
+[GeneratedComInterface, Guid("000214F9-0000-0000-C000-000000000046")]
+internal unsafe partial interface IShellLinkW
+{
+    [PreserveSig] int GetPath(char* pszFile, int cch, void* pfd, uint fFlags);
+    void _GetIDList();
+    void _SetIDList();
+    void _GetDescription();
+    void _SetDescription();
+    void _GetWorkingDirectory();
+    void _SetWorkingDirectory();
+    [PreserveSig] int GetArguments(char* pszArgs, int cch);
+    [PreserveSig] int SetArguments(char* pszArgs);
+    void _GetHotkey();
+    void _SetHotkey();
+    void _GetShowCmd();
+    void _SetShowCmd();
+    void _GetIconLocation();
+    void _SetIconLocation();
+    void _SetRelativePath();
+    void _Resolve();
+    [PreserveSig] int SetPath(char* pszFile);
+}
+
 internal static class ShellGuids
 {
     public static readonly Guid CLSID_ShellWindows = new("9BA05972-F6A8-11CF-A442-00A0C90A8F39");
     public static readonly Guid CLSID_DesktopWallpaper = new("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD");
     public static readonly Guid CLSID_DragDropHelper = new("4657278A-411B-11D2-839A-00C04FD918D0");
+    public static readonly Guid CLSID_ShellLink = new("00021401-0000-0000-C000-000000000046");
     public static readonly Guid SID_STopLevelBrowser = new("4C96BE40-915C-11CF-99D3-00AA004AE837");
     public static readonly Guid FOLDERID_Desktop = new("B4BFCC3A-DB2C-424C-B029-7FE99A87C641");
+    public static readonly Guid FOLDERID_PublicDesktop = new("C4AA340D-F20F-4863-AFEF-F87EF2E6BA25");
 
     public static readonly Guid IID_IUnknown = new("00000000-0000-0000-C000-000000000046");
     public static Guid IID<T>() => typeof(T).GUID;

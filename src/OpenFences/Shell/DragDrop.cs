@@ -73,23 +73,28 @@ internal partial interface IDropSource
 /// *cancel* the OLE drop and reposition the icon ourselves. Letting Explorer's desktop drop target
 /// handle it could move a Public Desktop shortcut into the user's Desktop (UAC prompt) or create
 /// "- Copy" duplicates; cancelling makes "drag out of a fence" a pure, safe layout operation.
+/// Releases over a desktop drop target (Recycle Bin, a folder, or an app shortcut) are NOT
+/// cancelled so Explorer performs the drop in one gesture.
 /// </summary>
 [GeneratedComClass]
-internal sealed partial class FenceDropSource(Func<bool> isOverDesktop) : IDropSource
+internal sealed partial class FenceDropSource(Func<uint, bool> isOverBareDesktop) : IDropSource
 {
-    private const int DRAGDROP_S_DROP = 0x00040100, DRAGDROP_S_CANCEL = 0x00040101, DRAGDROP_S_USEDEFAULTCURSORS = 0x00040102;
-
     public bool ReleasedOnDesktop { get; private set; }
+    public uint LastEffect { get; private set; }
 
     public int QueryContinueDrag(int escapePressed, uint keyState)
     {
-        if (escapePressed != 0) return DRAGDROP_S_CANCEL;
+        if (escapePressed != 0) return Native.DRAGDROP_S_CANCEL;
         if ((keyState & (Native.MK_LBUTTON | Native.MK_RBUTTON)) != 0) return 0;
-        if (isOverDesktop()) { ReleasedOnDesktop = true; return DRAGDROP_S_CANCEL; }
-        return DRAGDROP_S_DROP;
+        if (isOverBareDesktop(LastEffect)) { ReleasedOnDesktop = true; return Native.DRAGDROP_S_CANCEL; }
+        return Native.DRAGDROP_S_DROP;
     }
 
-    public int GiveFeedback(uint effect) => DRAGDROP_S_USEDEFAULTCURSORS;
+    public int GiveFeedback(uint effect)
+    {
+        LastEffect = effect;
+        return Native.DRAGDROP_S_USEDEFAULTCURSORS;
+    }
 
     public nint AsPointer() => ComHelper.GetPointer<IDropSource>(this);
 }

@@ -115,13 +115,13 @@ internal sealed class DesktopStorage
 
     private bool Taken(string path) => Exists(path) || IsClaimed(path);
 
-    /// <summary>Moves a desktop item into storage. On success <paramref name="stored"/> is its new identity.</summary>
-    public Outcome MoveIn(string desktopName, out string stored)
+    /// <summary>Moves a desktop item into storage under <paramref name="targetFileName"/>. On success <paramref name="stored"/> is its new identity.</summary>
+    public Outcome MoveInAs(string desktopName, string targetFileName, out string stored)
     {
-        string target = Path.Combine(Dir, Path.GetFileName(desktopName));
+        string target = Path.Combine(Dir, targetFileName);
         // A stored item with the same name can exist (two different "New Text Document.txt" fenced at
         // different times): never overwrite, pick "name (2).ext" like Explorer does.
-        stored = Taken(target) ? UniqueName(Dir, Path.GetFileName(desktopName)) : target;
+        stored = Taken(target) ? UniqueName(Dir, targetFileName) : target;
         bool isDir = Directory.Exists(desktopName);
         if (!Native.MoveFileEx(desktopName, stored, 0))
         {
@@ -131,6 +131,10 @@ internal sealed class DesktopStorage
         Notify(isDir, removed: desktopName, added: stored);
         return Outcome.Moved;
     }
+
+    /// <summary>Moves a desktop item into storage. On success <paramref name="stored"/> is its new identity.</summary>
+    public Outcome MoveIn(string desktopName, out string stored) =>
+        MoveInAs(desktopName, Path.GetFileName(desktopName), out stored);
 
     /// <summary>
     /// Moves a stored item back to the desktop. Returns its desktop path, or null if it could not be
@@ -153,6 +157,48 @@ internal sealed class DesktopStorage
     }
 
     /// <summary>
+    /// Moves a stored item aside inside the storage folder so the caller can recycle it safely.
+    /// </summary>
+    public Outcome SetAside(string stored, out string aside)
+    {
+        bool isDir = Directory.Exists(stored);
+        string asideName = isDir
+            ? Path.GetFileName(stored) + " (old)"
+            : Path.GetFileNameWithoutExtension(stored) + " (old)" + Path.GetExtension(stored);
+        aside = UniqueName(Dir, asideName);
+        if (!Native.MoveFileEx(stored, aside, 0))
+        {
+            int err = Marshal.GetLastPInvokeError();
+            return err is 32 or 33 or 5 ? Outcome.InUse : Outcome.Failed;
+        }
+        return Outcome.Moved;
+    }
+
+    /// <summary>
+    /// Replaces a stored file or folder with an incoming desktop file or folder. Reversible at every
+    /// step: the existing item is first set aside (<paramref name="aside"/>; the caller recycles it),
+    /// and restored if the incoming item cannot be moved in (e.g. still open in another program).
+    /// </summary>
+    public Outcome ReplaceItem(string stored, string desktopName, out string aside)
+    {
+        bool oldIsDir = Directory.Exists(stored);
+        bool newIsDir = Directory.Exists(desktopName);
+        var setAside = SetAside(stored, out aside);
+        if (setAside != Outcome.Moved) return setAside;
+        if (!Native.MoveFileEx(desktopName, stored, 0))
+        {
+            int err = Marshal.GetLastPInvokeError();
+            if (!Native.MoveFileEx(aside, stored, 0))
+                Log.Error($"Could not restore {stored} from {aside} (error {Marshal.GetLastPInvokeError()}).");
+            return err is 32 or 33 or 5 ? Outcome.InUse : Outcome.Failed;
+        }
+        if (oldIsDir != newIsDir)
+            Native.SHChangeNotifyPathNoWait(oldIsDir ? ChangeWatcher.SHCNE_RMDIR : ChangeWatcher.SHCNE_DELETE, stored);
+        Notify(newIsDir, removed: desktopName, added: stored);
+        return Outcome.Moved;
+    }
+
+    /// <summary>
     /// Replaces a stored shortcut with a newer one an installer or updater just put on the desktop
     /// (WeChat, QQ and many others recreate their shortcut on every update). Reversible at every step:
     /// the old shortcut is first set aside (<paramref name="aside"/>; the caller recycles it), and put
@@ -160,16 +206,12 @@ internal sealed class DesktopStorage
     /// </summary>
     public bool ReplaceShortcut(string stored, string desktopName, out string aside)
     {
-        aside = UniqueName(Dir, Path.GetFileNameWithoutExtension(stored) + " (old)" + Path.GetExtension(stored));
-        if (!Native.MoveFileEx(stored, aside, 0)) return false;
-        if (!Native.MoveFileEx(desktopName, stored, 0))
+        var outcome = ReplaceItem(stored, desktopName, out aside);
+        if (outcome != Outcome.Moved)
         {
-            int err = Marshal.GetLastPInvokeError();
-            if (!Native.MoveFileEx(aside, stored, 0)) Log.Error($"Could not restore {stored} from {aside} (error {Marshal.GetLastPInvokeError()}).");
-            Log.Info($"Could not store the updated shortcut {desktopName} (error {err}); kept the fenced one.");
+            Log.Info($"Could not store the updated shortcut {desktopName} ({outcome}); kept the fenced one.");
             return false;
         }
-        Notify(false, removed: desktopName, added: stored);
         return true;
     }
 
@@ -180,12 +222,34 @@ internal sealed class DesktopStorage
     /// True when two files differ in content. A pasted copy of a fenced shortcut is byte-identical;
     /// a shortcut recreated by an updater is not (it records the updated target's size and time).
     /// </summary>
-    public static bool ContentDiffers(string a, string b)
+    public static bool ContentDiffers(string a, string b) => TryContentDiffers(a, b, out _);
+
+    /// <summary>
+    /// Like <see cref="ContentDiffers"/>, but reports <paramref name="locked"/> when either file
+    /// cannot be read right now (e.g. an installer is still writing it) so the caller can retry.
+    /// </summary>
+    public static bool TryContentDiffers(string a, string b, out bool locked)
     {
+        locked = false;
         try
         {
             var fa = new FileInfo(a); var fb = new FileInfo(b);
+            if (!fa.Exists || !fb.Exists) return false;
             return fa.Length != fb.Length || !File.ReadAllBytes(a).AsSpan().SequenceEqual(File.ReadAllBytes(b));
+        }
+        catch (IOException) { locked = true; return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>True when the current process can modify/delete <paramref name="path"/> without elevation.</summary>
+    public static bool CanModify(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path)) return false;
+            if (!File.Exists(path)) return false;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+            return true;
         }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }

@@ -353,8 +353,26 @@ public static unsafe partial class Native
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
     public static partial int MessageBoxW(nint hwnd, string text, string caption, uint type);
     public const uint MB_OK = 0x0, MB_YESNOCANCEL = 0x3, MB_ICONINFORMATION = 0x40, MB_ICONWARNING = 0x30, MB_SETFOREGROUND = 0x10000;
-    public const int IDYES = 6, IDNO = 7;
+    public const int IDCANCEL = 2, IDYES = 6, IDNO = 7;
     public const uint NIF_INFO = 0x10, NIIF_INFO = 0x1, NIIF_RESPECT_QUIET_TIME = 0x80, NIN_BALLOONUSERCLICK = WM_USER + 5;
+
+    public const uint LVM_GETNEXTITEM = 0x100C;
+    public const nint LVNI_DROPHILITED = 0x0008;
+    public const uint SMTO_ABORTIFHUNG = 0x0002;
+    public const int DRAGDROP_S_DROP = 0x00040100, DRAGDROP_S_CANCEL = 0x00040101, DRAGDROP_S_USEDEFAULTCURSORS = 0x00040102;
+
+    public const int TDF_ALLOW_DIALOG_CANCELLATION = 0x0008, TDF_USE_COMMAND_LINKS = 0x0010, TDF_SIZE_TO_CONTENT = 0x01000000;
+    public const int TDCBF_CANCEL_BUTTON = 0x0008;
+    public static readonly nint TD_WARNING_ICON = unchecked((nint)(ushort)0xFFFF), TD_INFORMATION_ICON = unchecked((nint)(ushort)0xFFFD);
+
+    [LibraryImport("user32.dll")]
+    public static partial nint SendMessageTimeoutW(nint hwnd, uint msg, nint w, nint l, uint flags, uint timeoutMs, out nint result);
+
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial uint RegisterClipboardFormatW(string name);
+
+    [LibraryImport("comctl32.dll")]
+    public static partial int TaskDialogIndirect(TASKDIALOGCONFIG* config, out int button, out int radioButton, out int verificationChecked);
 
     // WinEvents (out-of-context: delivered to our message loop, nothing injected into Explorer)
     public const uint EVENT_OBJECT_CREATE = 0x8000, EVENT_OBJECT_DESTROY = 0x8001, EVENT_OBJECT_REORDER = 0x8004,
@@ -382,6 +400,8 @@ public static unsafe partial class Native
     [LibraryImport("shcore.dll")] public static partial int GetDpiForMonitor(nint mon, int type, out uint dpiX, out uint dpiY);
     [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16)] public static partial nint GetModuleHandleW(string? name);
     [LibraryImport("kernel32.dll")] public static partial uint GetCurrentThreadId();
+    [LibraryImport("kernel32.dll")] public static partial nint GlobalLock(nint hMem);
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool GlobalUnlock(nint hMem);
 
     // ---- ole32 -------------------------------------------------------------------------
     [LibraryImport("ole32.dll")] public static partial int OleInitialize(nint reserved);
@@ -392,6 +412,7 @@ public static unsafe partial class Native
     [LibraryImport("ole32.dll")] public static partial int RevokeDragDrop(nint hwnd);
     [LibraryImport("ole32.dll")] public static partial int CoCreateInstance(in Guid clsid, nint outer, uint ctx, in Guid iid, out nint ppv);
     [LibraryImport("ole32.dll")] public static partial void CoTaskMemFree(nint p);
+    [LibraryImport("ole32.dll")] public static partial void ReleaseStgMedium(STGMEDIUM* medium);
 
     // ---- shell32 -----------------------------------------------------------------------
     [LibraryImport("shell32.dll")] public static partial int SHGetDesktopFolder(out nint ppshf);
@@ -488,4 +509,67 @@ public unsafe struct SHFILEOPSTRUCTW
     public int fAnyOperationsAborted;
     public nint hNameMappings;
     public char* lpszProgressTitle;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct FORMATETC
+{
+    public ushort cfFormat;
+    public nint ptd;
+    public uint dwAspect;
+    public int lindex;
+    public uint tymed;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct STGMEDIUM
+{
+    public uint tymed;
+    public nint data;
+    public nint pUnkForRelease;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct DROPDESCRIPTION
+{
+    public int type;
+    public fixed char szMessage[260];
+    public fixed char szInsert[260];
+}
+
+// CommCtrl.h wraps TASKDIALOG_BUTTON and TASKDIALOGCONFIG in <pshpack1.h> on both x86 and x64.
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public unsafe struct TASKDIALOG_BUTTON
+{
+    public int nButtonID;
+    public char* pszButtonText;
+}
+
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public unsafe struct TASKDIALOGCONFIG
+{
+    public uint cbSize;
+    public nint hwndParent;
+    public nint hInstance;
+    public int dwFlags;
+    public int dwCommonButtons;
+    public char* pszWindowTitle;
+    public nint pszMainIcon;
+    public char* pszMainInstruction;
+    public char* pszContent;
+    public uint cButtons;
+    public TASKDIALOG_BUTTON* pButtons;
+    public int nDefaultButton;
+    public uint cRadioButtons;
+    public TASKDIALOG_BUTTON* pRadioButtons;
+    public int nDefaultRadioButton;
+    public char* pszVerificationText;
+    public char* pszExpandedInformation;
+    public char* pszExpandedControlText;
+    public char* pszCollapsedControlText;
+    public nint pszFooterIcon;
+    public char* pszFooter;
+    public nint pfCallback;
+    public nint lpCallbackData;
+    public uint cxWidth;
 }

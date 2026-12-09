@@ -68,7 +68,8 @@ Since 0.1.4, a fenced **file** leaves the Desktop folder instead.
 * **Identity follows the file.** A fence entry is the desktop path while the item is on the
   desktop, and the storage path while it is stored. A new desktop file that shares a name with a
   stored one is therefore never mistaken for it.
-* Never overwrite: a name clash in either direction picks `name (2).ext`.
+* Never silently overwrite: background moves pick `name (2).ext` on a clash. Interactive drops from
+  the desktop into a fence prompt **Replace** (old item recycled reversibly) / **Keep both** / **Skip**.
 * Exit moves everything back, rewrites fence entries to desktop paths, then lays the icons out
   where the fence was. On log-off with *Start with Windows* enabled (sign-in task or legacy Run
   key for this exe, not disabled, and not a Restart Manager `ENDSESSION_CLOSEAPP`), items stay
@@ -88,8 +89,9 @@ Since 0.1.4, a fenced **file** leaves the Desktop folder instead.
   (`ShellOps.WithFolder`), because a stored item is not a child of the desktop root.
 * External drops are forwarded to the **storage folder's** own drop target
   (`IShellFolder.CreateViewObject(IID_IDropTarget)`), so dropped items never touch the desktop.
-* A shortcut (`.lnk`/`.url`) that appears on the desktop with the name of a stored, fenced
-  shortcut replaces it (the old one is recycled). Installers recreate shortcuts on every update.
+* A shortcut (`.lnk`/`.url`) recreated on the User or Public Desktop by an installer or updater
+  replaces its matching fenced shortcut (by name, version-bumped name, or resolved target + args,
+  recycling the old stored copy).
 * Measured with `storetest.ps1` on Windows 11 26200: across three refreshes (F5) the fenced file
   appeared 0 times, polling the list-view item count continuously. A forced kill left the file in
   storage, and the next start resumed it. A drop from a folder landed in storage without ever
@@ -152,6 +154,9 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
 3. **Dragging out of a fence onto the bare desktop cancels the OLE drop** (`FenceDropSource`) and
    repositions the icon itself. Letting Explorer's desktop drop target handle it could move a
    Public-Desktop shortcut into the user's Desktop (a UAC prompt) or create "- Copy" duplicates.
+   Releases over a desktop drop target (Recycle Bin, desktop folder, or app shortcut — detected via
+   `LVNI_DROPHILITED` and `CFSTR_DROPDESCRIPTION`) are not cancelled so Explorer completes the drop
+   in one gesture.
 4. **Accept whatever drop effect the source allows** for items the fence re-files itself. Special
    shell folders only allow LINK. External drops are forwarded to the storage folder's own drop
    target, then adopted by what *arrives* (`ArrivalMatcher`), never by a guessed file name.

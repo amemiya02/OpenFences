@@ -15,6 +15,46 @@ public static class DropEffects
 }
 
 /// <summary>
+/// Distinguishes a release over the bare desktop (where OpenFences cancels the OLE drop and
+/// repositions the icon itself) from a release over a desktop drop target such as the Recycle Bin,
+/// a desktop folder, or an executable/shortcut icon (where Explorer must perform the OLE drop).
+/// </summary>
+public static class DropTargetClassifier
+{
+    public static bool IsBareDesktopRelease(
+        bool isDesktopSurface,
+        bool listViewDropHighlighted,
+        uint lastDropEffect,
+        int dropImageType,
+        string? dropInsert,
+        string? desktopDisplayName)
+    {
+        if (!isDesktopSurface) return false;
+        if (listViewDropHighlighted) return false;
+        if (lastDropEffect != DropEffects.None
+            && dropImageType > 0
+            && !string.IsNullOrWhiteSpace(dropInsert)
+            && !string.Equals(dropInsert.Trim(), desktopDisplayName?.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return true;
+    }
+}
+
+public enum ConflictAction { Replace, KeepBoth, Skip }
+
+public readonly record struct ConflictChoice(ConflictAction Action, bool ApplyToAll);
+
+public sealed record NameConflict(
+    string IncomingPath,
+    string ExistingPath,
+    string? ExistingFenceTitle,
+    string TargetFenceTitle,
+    string UniqueKeepBothName,
+    int RemainingConflicts);
+
+/// <summary>
 /// After an external drop, decides which newly appeared desktop items came from that drop.
 /// Expected names (predicted from the source) are taken first. Then any other item that appeared
 /// since the drop and is in no fence is taken, up to the number of dropped items: that covers
@@ -48,18 +88,29 @@ public sealed class ArrivalMatcher
 
     public bool IsDone(long now) => now > _expires || (_count is int c && _taken.Count >= c);
 
-    public List<string> Match(IEnumerable<string> current, Func<string, bool> isFenced, long now)
+    public List<string> Match(IEnumerable<string> current, Func<string, bool> isFenced, long now,
+        Func<string, bool>? wasReplaced = null)
     {
         var result = new List<string>();
         if (IsDone(now)) return result;
-        var present = current.Where(n => !_taken.Contains(n) && !isFenced(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var all = current.Where(n => !_taken.Contains(n)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var present = all.Where(n => !isFenced(n)).ToList();
         bool Expected(string n) => _expected.Contains(n, StringComparer.OrdinalIgnoreCase);
+
+        // If the shell replaced an existing expected item on disk (including one already in a fence),
+        // detect it immediately so the target fence can refresh its icon and adopt it.
+        var replaced = wasReplaced is null
+            ? Enumerable.Empty<string>()
+            : all.Where(n => Expected(n) && _before.Contains(n) && wasReplaced(n));
+
         // 1. predicted and new, 2. anything else new (renamed copies, created shortcuts),
-        // 3. after the grace period: a predicted name that already existed. That is "Replace" (or
-        //    Explorer's view still listing a just-deleted file of the same name).
+        // 3. confirmed replaced expected items,
+        // 4. after the grace period: an unfenced predicted name that already existed.
         var ordered = present.Where(n => Expected(n) && !_before.Contains(n))
             .Concat(present.Where(n => !Expected(n) && !_before.Contains(n)))
-            .Concat(now >= _graceUntil ? present.Where(n => Expected(n) && _before.Contains(n)) : []);
+            .Concat(replaced)
+            .Concat(now >= _graceUntil ? present.Where(n => Expected(n) && _before.Contains(n)) : [])
+            .Distinct(StringComparer.OrdinalIgnoreCase);
         foreach (var n in ordered)
         {
             if (_count is int c && _taken.Count >= c) break;

@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using OpenFences.App;
+using OpenFences.Core;
 using OpenFences.Interop;
 
 namespace OpenFences.Shell;
@@ -208,6 +209,164 @@ internal static unsafe class ShellOps
     public static string? DesktopDirectory()
     {
         return Native.SHGetKnownFolderPath(ShellGuids.FOLDERID_Desktop, 0, 0, out nint p) >= 0 ? Native.TakeCoTaskString(p) : null;
+    }
+
+    public static string? PublicDesktopDirectory()
+    {
+        return Native.SHGetKnownFolderPath(ShellGuids.FOLDERID_PublicDesktop, 0, 0, out nint p) >= 0 ? Native.TakeCoTaskString(p) : null;
+    }
+
+    private static string? s_desktopDisplayName;
+
+    /// <summary>Localized shell display name of the Desktop root (e.g. "Desktop", "桌面").</summary>
+    public static string? DesktopDisplayName()
+    {
+        if (s_desktopDisplayName is not null) return s_desktopDisplayName;
+        ushort empty = 0;
+        if (Native.SHGetNameFromIDList((nint)(&empty), 0 /*SIGDN_NORMALDISPLAY*/, out nint s) >= 0)
+            s_desktopDisplayName = Native.TakeCoTaskString(s);
+        return s_desktopDisplayName;
+    }
+
+    private static ushort s_cfDropDescription;
+
+    /// <summary>
+    /// Reads the shell's CFSTR_DROPDESCRIPTION ("DropDescription") format from an IDataObject,
+    /// populated by Explorer's IDropTarget::DragOver to describe the hovered target.
+    /// </summary>
+    public static bool TryReadDropDescription(nint dataObject, out int imageType, out string insert)
+    {
+        imageType = -1;
+        insert = "";
+        if (dataObject == 0) return false;
+        if (s_cfDropDescription == 0) s_cfDropDescription = (ushort)Native.RegisterClipboardFormatW("DropDescription");
+        if (s_cfDropDescription == 0) return false;
+
+        if (Marshal.QueryInterface(dataObject, typeof(IDataObjectCom).GUID, out nint pObj) < 0 || pObj == 0)
+            return false;
+        var obj = ComHelper.Wrap<IDataObjectCom>(pObj);
+        try
+        {
+            var fmt = new FORMATETC { cfFormat = s_cfDropDescription, dwAspect = 1 /*DVASPECT_CONTENT*/, lindex = -1, tymed = 1 /*TYMED_HGLOBAL*/ };
+            STGMEDIUM med = default;
+            if (obj.GetData(&fmt, &med) < 0 || med.tymed != 1 || med.data == 0) return false;
+            try
+            {
+                nint ptr = Native.GlobalLock(med.data);
+                if (ptr == 0) return false;
+                try
+                {
+                    var desc = (DROPDESCRIPTION*)ptr;
+                    imageType = desc->type;
+                    int len = 0;
+                    while (len < 260 && desc->szInsert[len] != '\0') len++;
+                    insert = new string(desc->szInsert, 0, len);
+                    return true;
+                }
+                finally { Native.GlobalUnlock(med.data); }
+            }
+            finally { Native.ReleaseStgMedium(&med); }
+        }
+        finally { ComHelper.Dispose(obj); }
+    }
+
+    /// <summary>Obtains the shell IDropTarget for a desktop child item (e.g. Recycle Bin).</summary>
+    public static IDropTarget? GetDesktopItemDropTarget(Pidl pidl, nint hwnd = 0)
+    {
+        using var pin = pidl.Pin();
+        nint child = pin.Ptr;
+        int hr = Desktop.GetUIObjectOf(hwnd, 1, &child, typeof(IDropTarget).GUID, 0, out nint p);
+        return ComHelper.TryWrap<IDropTarget>(hr, p);
+    }
+
+    /// <summary>
+    /// Reads the target path and arguments of a .lnk shortcut (via IShellLinkW, without triggering
+    /// MSI repair or network resolution) or the URL of a .url shortcut.
+    /// </summary>
+    public static ShortcutTarget? ReadShortcutTarget(string path) => ReadShortcutTarget(path, out _);
+
+    public static ShortcutTarget? ReadShortcutTarget(string path, out bool locked)
+    {
+        locked = false;
+        string ext = Path.GetExtension(path);
+        if (ext.Equals(".url", StringComparison.OrdinalIgnoreCase)) return ReadUrlShortcut(path, out locked);
+        if (!ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase)) return null;
+        try
+        {
+            var link = ComHelper.Create<IShellLinkW>(ShellGuids.CLSID_ShellLink, Native.CLSCTX_INPROC_SERVER);
+            try
+            {
+                var pf = (IPersistFile)link;
+                int hr;
+                fixed (char* pPath = path)
+                    hr = pf.Load(pPath, 0 /*STGM_READ*/);
+                if (hr < 0)
+                {
+                    if (hr is unchecked((int)0x80030020) /*STG_E_SHAREVIOLATION*/
+                        or unchecked((int)0x80030021) /*STG_E_LOCKVIOLATION*/
+                        or unchecked((int)0x80070020) /*ERROR_SHARING_VIOLATION*/
+                        or unchecked((int)0x80070021) /*ERROR_LOCK_VIOLATION*/)
+                        locked = true;
+                    return null;
+                }
+
+                char* targetBuf = stackalloc char[1024];
+                targetBuf[0] = '\0';
+                // SLGP_RAWPATH (4) avoids resolving broken targets or triggering Windows Installer.
+                if (link.GetPath(targetBuf, 1024, null, 4) < 0 || targetBuf[0] == '\0')
+                    link.GetPath(targetBuf, 1024, null, 0);
+                string raw = new string(targetBuf).Trim();
+                if (raw.Length == 0) return null;
+
+                string expanded = Environment.ExpandEnvironmentVariables(raw);
+                try { if (Path.IsPathRooted(expanded)) expanded = Path.GetFullPath(expanded); } catch (ArgumentException) { }
+
+                char* argsBuf = stackalloc char[2048];
+                argsBuf[0] = '\0';
+                link.GetArguments(argsBuf, 2048);
+                string args = new string(argsBuf).Trim();
+                return new ShortcutTarget(expanded, args);
+            }
+            finally { ComHelper.Dispose(link); }
+        }
+        catch (COMException) { return null; }
+        catch (IOException) { locked = true; return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
+    private static ShortcutTarget? ReadUrlShortcut(string path, out bool locked)
+    {
+        locked = false;
+        try
+        {
+            foreach (var line in File.ReadLines(path))
+            {
+                var trimmed = line.Trim();
+                if (trimmed.StartsWith("URL=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string url = trimmed[4..].Trim();
+                    return url.Length > 0 ? new ShortcutTarget(url, "") : null;
+                }
+            }
+            return null;
+        }
+        catch (IOException) { locked = true; return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>Creates a real Windows .lnk file (used by tests).</summary>
+    internal static void CreateShortcutForTest(string lnkPath, string targetPath, string arguments = "")
+    {
+        var link = ComHelper.Create<IShellLinkW>(ShellGuids.CLSID_ShellLink, Native.CLSCTX_INPROC_SERVER);
+        try
+        {
+            fixed (char* pt = targetPath) Native.ThrowIfFailed(link.SetPath(pt));
+            if (arguments.Length > 0)
+                fixed (char* pa = arguments) Native.ThrowIfFailed(link.SetArguments(pa));
+            var pf = (IPersistFile)link;
+            fixed (char* pp = lnkPath) Native.ThrowIfFailed(pf.Save(pp, 1));
+        }
+        finally { ComHelper.Dispose(link); }
     }
 
     /// <summary>Parsing names (desktop-absolute) of items in a drag &amp; drop data object.</summary>

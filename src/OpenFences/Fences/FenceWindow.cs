@@ -843,12 +843,14 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         nint data = ShellOps.GetDataObject(sel.Select(i => i.Pidl).ToList(), Hwnd);
         if (data == 0) return;
         var names = sel.Select(i => i.ParsingName).ToList();
-        var source = new FenceDropSource(_mgr.IsCursorOverBareDesktop);
+        var source = new FenceDropSource(effect => _mgr.IsCursorOverBareDesktop(data, effect));
         nint src = source.AsPointer();
+        int hr;
         try
         {
             _mgr.InternalDrag = names;
-            Native.SHDoDragDrop(Hwnd, data, src, DropEffect.Copy | DropEffect.Move | DropEffect.Link, out _);
+            _mgr.InternalDropHandled = false;
+            hr = Native.SHDoDragDrop(Hwnd, data, src, DropEffect.Copy | DropEffect.Move | DropEffect.Link, out _);
         }
         finally
         {
@@ -860,6 +862,10 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         {
             Native.GetCursorPos(out var at);
             _mgr.ReleaseToDesktop(names, at, this);
+        }
+        else if (hr == Native.DRAGDROP_S_DROP && !_mgr.InternalDropHandled)
+        {
+            _mgr.OnExternalDragOut(names);
         }
     }
 
@@ -905,10 +911,13 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         switch (kind)
         {
             case DropKind.Internal:
-            case DropKind.Desktop:
                 // SAFETY: report DROPEFFECT_NONE. Returning MOVE to Explorer as the drag source would
                 // let it perform an "unoptimized move" cleanup and delete the originals.
+                _mgr.InternalDropHandled = true;
                 _mgr.Adopt(_dropNames, this, index);
+                break;
+            case DropKind.Desktop:
+                _mgr.AdoptFromDesktop(_dropNames, this, index);
                 break;
             case DropKind.External:
                 result = _mgr.ExternalDrop(dataObject, keyState, pt, allowed, this, index);

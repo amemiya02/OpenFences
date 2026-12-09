@@ -4,6 +4,38 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] - 2026-12-09
+
+### Fixed
+- **Dropping a same-named file into a fence now asks whether to replace it.**
+  - Dragging a file or folder from the desktop into a fence that already has an item of the same
+    name now opens a native dialog with **Replace** (moves the existing item to the Recycle Bin,
+    undoable), **Keep both** (`name (2)`), or **Skip**, with a "Do this for all" option on batch
+    drops. Before, it silently renamed the incoming file to `name (2)`.
+  - Dropping a same-named file from another folder now lets Windows' Replace/Skip dialog appear as
+    a proper foreground window, immediately refreshes the replaced item's icon, and moves it to the
+    target fence if it belonged to a different fence.
+  - Explicitly dropping a new file that shares a name with a previously deleted item no longer
+    inherits a `(2)` suffix or gets hijacked by another fence's stale entry.
+- **Dragging an item from a fence directly onto the Recycle Bin now recycles it in one step.**
+  - Before, dropping onto the Recycle Bin (or a desktop folder or app shortcut) was treated as a
+    release onto the bare desktop, dumping the item outside the fence so you had to drag it a
+    second time.
+  - OpenFences now checks both the desktop list view's drop highlight (`LVNI_DROPHILITED`) and the
+    shell's `DropDescription` so drops onto desktop drop targets complete directly through Explorer,
+    and follows up with a refresh so recycled or moved items disappear promptly.
+- **Updated app shortcuts recreated on the desktop now reliably replace fenced shortcuts.**
+  - Handles shortcuts created in the **Public Desktop** (`C:\Users\Public\Desktop`) as well as the
+    user's Desktop (adopting and hiding the Public Desktop shortcut in place while recycling the
+    old stored copy, without needing administrator rights).
+  - Recognises recreated shortcuts whose bytes are identical to the old one (such as `.url`
+    shortcuts and Electron/launcher `.lnk` files) by their newer modification time, while still
+    leaving Ctrl+C / Ctrl+V copies untouched.
+  - Handles version-bumped shortcut names (e.g. `App 11.0.0.lnk` → `App 11.1.0.lnk`), renamed
+    shortcuts targeting the same executable and arguments, deleted-and-recreated Public Desktop
+    shortcuts, temporarily locked installer files (retried automatically), and in-place icon
+    updates.
+
 ## [0.1.5] - 2026-12-02
 
 ### Changed
@@ -195,6 +227,9 @@ First public preview.
 - After Explorer restarts, fences reattach automatically, but this path has had less real-world
   testing than the others.
 
+[0.1.6]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.6
+[0.1.5]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.5
+[0.1.4]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.4
 [0.1.3]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.3
 [0.1.2]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.2
 [0.1.1]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.1

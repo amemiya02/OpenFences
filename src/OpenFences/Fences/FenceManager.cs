@@ -27,6 +27,7 @@ internal sealed unsafe class FenceManager : IDisposable
     public const nuint TimerAnimate = 1, TimerSave = 2, TimerRefresh = 3, TimerRender = 4, TimerReattach = 5;
 
     private readonly nint _host;
+    private readonly SynchronizationContext _ui;
     private readonly LayoutStore _store = new(LayoutStore.DefaultPath);
     private readonly DesktopBridge _bridge = new();
     private readonly IconLoader _icons;
@@ -35,14 +36,26 @@ internal sealed unsafe class FenceManager : IDisposable
     private readonly HashSet<(string, int)> _iconPending = [];
     private readonly Dictionary<string, POINT> _parkedAt = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Guid, List<DesktopItem>> _itemsCache = [];
-    private readonly List<(ArrivalMatcher Matcher, FenceWindow Fence, int Index)> _arrivals = [];
+    private readonly List<PendingArrival> _arrivals = [];
     private readonly DesktopDropForwarder _extDrop;
     private Dictionary<string, DesktopItem> _index = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<string, DesktopItem> _stored = new(StringComparer.OrdinalIgnoreCase);
     private DesktopStorage? _storage;
     private readonly HashSet<string> _moveFailLogged = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<PendingPlacement> _placements = [];
+    private readonly HashSet<string> _seenDesktop = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _lastShellEvent = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _fencedWriteTicks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (long WriteTicks, ShortcutTarget? Target)> _shortcutTargetCache = new(StringComparer.OrdinalIgnoreCase);
+    private long _shellEventSeq;
+    private int _shortcutRetryCount;
+    private List<string>? _dragOutWatch;
+    private long _dragOutWatchUntil;
     private bool _restoringFlags;
+
+    private readonly record struct FileStamp(bool Exists, bool IsDir, long Length, long LastWriteTicks);
+    private sealed record PendingArrival(ArrivalMatcher Matcher, FenceWindow Fence, int Index,
+        Dictionary<string, FileStamp> PreExisting, long StartedSeq);
 
     /// <summary>Items that just left storage, to be positioned once Explorer shows them.</summary>
     private sealed record PendingPlacement(List<string> Names, FenceSlots Slots, long Deadline);
@@ -60,6 +73,7 @@ internal sealed unsafe class FenceManager : IDisposable
     public IDropTargetHelper? DropHelper { get; }
     public int DesktopIconSize { get; private set; } = 48;
     public List<string>? InternalDrag { get; set; }
+    public bool InternalDropHandled { get; set; }
     /// <summary>--bench: show every desktop item in the first fence, never park, never touch Explorer settings.</summary>
     public bool BenchMode { get; init; }
     public PerfRecorder? Perf { get; init; }
@@ -67,11 +81,15 @@ internal sealed unsafe class FenceManager : IDisposable
     public bool FencesVisible { get; private set; } = true;
     public ChangeWatcher? Watcher { get; set; }
     public ChangeWatcher? StorageWatcher { get; private set; }
+    public Func<NameConflict, ConflictChoice> ConflictPrompt { get; set; } = ConflictDialog.Show;
 
     public FenceManager(nint host, SynchronizationContext ui)
     {
         _host = host;
-        _extDrop = new DesktopDropForwarder(host);
+        _ui = ui;
+        // Pass 0 as owner so Explorer's native Replace/Skip dialog on external drops is a proper
+        // foreground top-level dialog rather than owned by our hidden 0x0 host window.
+        _extDrop = new DesktopDropForwarder(0);
         _icons = new IconLoader(ui);
         Document = _store.Load();
         try { DropHelper = ComHelper.Create<IDropTargetHelper>(ShellGuids.CLSID_DragDropHelper, Native.CLSCTX_INPROC_SERVER); }
@@ -282,19 +300,55 @@ internal sealed unsafe class FenceManager : IDisposable
                 long now = Environment.TickCount64;
                 foreach (var a in _arrivals.ToList())
                 {
-                    var arrived = a.Matcher.Match(ArrivalPool(), IsFenced, now);
-                    if (arrived.Count > 0 && _fences.Contains(a.Fence)) AdoptCore(arrived, a.Fence, a.Index);
+                    bool WasReplaced(string p) => a.PreExisting.TryGetValue(p, out var old)
+                        && (!CaptureStamp(p).Equals(old)
+                            || (_lastShellEvent.TryGetValue(p, out long seq) && seq > a.StartedSeq));
+                    var arrived = a.Matcher.Match(ArrivalPool(), IsFenced, now, WasReplaced);
+                    if (arrived.Count > 0 && _fences.Contains(a.Fence))
+                    {
+                        var toAdopt = new List<string>();
+                        bool anyReplaced = false;
+                        foreach (var p in arrived)
+                        {
+                            if (a.PreExisting.ContainsKey(p))
+                            {
+                                anyReplaced = true;
+                                _stored.Remove(p);
+                                Renderer.ForgetIcon(p);
+                                _iconPending.RemoveWhere(k => k.Item1.Equals(p, StringComparison.OrdinalIgnoreCase));
+                                if (!a.Fence.Model.Items.Contains(p, StringComparer.OrdinalIgnoreCase))
+                                    toAdopt.Add(p);
+                            }
+                            else toAdopt.Add(p);
+                        }
+                        if (anyReplaced) { RescanStorage(); MembershipChanged(); }
+                        if (toAdopt.Count > 0) AdoptCore(toAdopt, a.Fence, a.Index);
+                    }
                     if (a.Matcher.IsDone(now)) _arrivals.Remove(a);
                 }
                 // Shell moves/copies complete asynchronously, and file-change notifications can be
                 // unreliable: keep looking while a drop is still expecting items.
                 if (_arrivals.Count > 0) Native.SetTimer(_host, TimerRefresh, 500, 0);
 
-                AbsorbUpdatedShortcuts();
+                // Follow up on async shell drag-outs (e.g. dropped onto Recycle Bin or a desktop folder)
+                // so items disappear promptly even if file-system notifications are delayed or broken.
+                if (_dragOutWatch is { Count: > 0 } watch)
+                {
+                    if (now < _dragOutWatchUntil && watch.Any(p => _stored.ContainsKey(p) || _index.ContainsKey(p)))
+                        Native.SetTimer(_host, TimerRefresh, 500, 0);
+                    else _dragOutWatch = null;
+                }
+
+                var lockedShortcuts = AbsorbUpdatedShortcuts();
                 StoreFencedDesktopItems(); // newly fenced files, a layout from an older version, retries
+                RefreshModifiedFencedIcons();
                 foreach (var f in _fences) f.OnItemsChanged();
                 RecoverOrphans(snap.Items.Where(i => _index.ContainsKey(i.ParsingName)));
                 ApplyPlacements();
+
+                foreach (var p in _index.Keys)
+                    if (lockedShortcuts is null || !lockedShortcuts.Contains(p)) _seenDesktop.Add(p);
+                _seenDesktop.IntersectWith(_index.Keys);
 
                 // Fenced items that could not be stored and that Explorer shows somewhere else
                 // (new item, Explorer restart, display change re-layout) get parked again.
@@ -322,10 +376,15 @@ internal sealed unsafe class FenceManager : IDisposable
                 }
                 if (_parkedAt.Remove(c.Name1, out var at)) _parkedAt[c.Name2] = at;
                 Renderer.ForgetIcon(c.Name1);
+                _lastShellEvent[c.Name2] = ++_shellEventSeq;
+                break;
+            case ChangeWatcher.SHCNE_CREATE or ChangeWatcher.SHCNE_MKDIR when c.Name1 is not null:
+                _lastShellEvent[c.Name1] = ++_shellEventSeq;
                 break;
             case ChangeWatcher.SHCNE_UPDATEITEM or ChangeWatcher.SHCNE_UPDATEIMAGE when c.Name1 is not null:
                 Renderer.ForgetIcon(c.Name1);
                 _iconPending.RemoveWhere(k => k.Item1.Equals(c.Name1, StringComparison.OrdinalIgnoreCase));
+                _lastShellEvent[c.Name1] = ++_shellEventSeq;
                 break;
             case ChangeWatcher.SHCNE_ASSOCCHANGED:
                 foreach (var n in _index.Keys) Renderer.ForgetIcon(n);
@@ -416,44 +475,295 @@ internal sealed unsafe class FenceManager : IDisposable
     }
 
     /// <summary>
-    /// Installers and updaters recreate their desktop shortcut on every update. When a shortcut shows
-    /// up on the desktop with the same name as a fenced, stored one, and different content (a pasted
-    /// copy is byte-identical; an updated one isn't), the new one replaces the old one in place. The
-    /// old one goes to the Recycle Bin, instead of a duplicate staying on the desktop.
+    /// Installers and updaters recreate their desktop shortcut on every update (in either the user's
+    /// Desktop or Public Desktop, sometimes with identical bytes, a bumped version number, or while
+    /// the old shortcut was renamed or deleted). Matches each unfenced desktop shortcut against fenced
+    /// shortcuts and replaces it in place, recycling the old stored copy instead of leaving duplicates.
+    /// Returns the set of incoming desktop paths that were temporarily locked (so the caller avoids
+    /// marking them as seen and retries shortly).
     /// </summary>
-    private void AbsorbUpdatedShortcuts()
+    private HashSet<string>? AbsorbUpdatedShortcuts()
     {
-        if (_storage is null || _stored.Count == 0) return;
-        bool changed = false;
+        if (_shutdown) return null;
+        var candidates = _index.Values
+            .Where(d => DesktopStorage.IsShortcut(d.ParsingName) && !IsFenced(d.ParsingName))
+            .ToList();
+        if (candidates.Count == 0) { _shortcutRetryCount = 0; return null; }
+
+        bool changed = false, modelMutated = false;
         var replaced = new List<string>();
+        var parkedToSwap = new List<(int FenceIdx, int ItemIdx, string OldPath, string NewPath)>();
+        HashSet<string>? lockedPaths = null;
+
         lock (_storageLock)
         {
-            if (_shutdown) return;
-            foreach (var d in _index.Values.ToList())
+            if (_shutdown) return null;
+            var fencedEntries = BuildFencedShortcutEntries();
+            if (fencedEntries.Count == 0) { _shortcutRetryCount = 0; return null; }
+
+            var claimedSlots = new HashSet<(int, int)>();
+            foreach (var d in candidates)
             {
-                if (!DesktopStorage.IsShortcut(d.ParsingName) || IsFenced(d.ParsingName) || !_storage.IsMovable(d.ParsingName)) continue;
-                string stored = Path.Combine(_storage.Dir, Path.GetFileName(d.ParsingName));
-                if (!_stored.ContainsKey(stored) || !IsFenced(stored) || !DesktopStorage.ContentDiffers(stored, d.ParsingName)) continue;
-                if (_storage.ReplaceShortcut(stored, d.ParsingName, out string aside))
+                if (!DesktopStorage.Exists(d.ParsingName)) continue;
+                bool isMovable = _storage is not null && _storage.IsMovable(d.ParsingName);
+                DateTime inWrite = SafeLastWriteUtc(d.ParsingName);
+                bool newlyAppeared = _desktopRead && !_seenDesktop.Contains(d.ParsingName);
+                var target = CachedShortcutTarget(d.ParsingName, inWrite, out bool targetLocked);
+                if (targetLocked)
                 {
-                    replaced.Add(aside);
-                    Log.Info($"Updated shortcut '{Path.GetFileName(stored)}' replaced the fenced one.");
-                    _index.Remove(d.ParsingName);
-                    _stored.Remove(stored); // re-resolved below: new target, new icon
-                    Renderer.ForgetIcon(stored);
-                    _iconPending.RemoveWhere(k => k.Item1.Equals(stored, StringComparison.OrdinalIgnoreCase));
+                    (lockedPaths ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(d.ParsingName);
+                    continue;
+                }
+                var incoming = new IncomingShortcut(d.ParsingName, isMovable, inWrite, newlyAppeared, target);
+
+                var available = claimedSlots.Count == 0
+                    ? fencedEntries
+                    : fencedEntries.Where(e => !claimedSlots.Contains((e.FenceIndex, e.ItemIndex))).ToList();
+                var match = ShortcutMatcher.FindMatch(incoming, available, CompareShortcutContent, out bool locked);
+                if (locked)
+                {
+                    (lockedPaths ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(d.ParsingName);
+                    continue;
+                }
+                if (match is not { } m) continue;
+
+                var existing = m.Existing;
+                var fenceModel = Document.Fences[existing.FenceIndex];
+                if (existing.ItemIndex >= fenceModel.Items.Count
+                    || !fenceModel.Items[existing.ItemIndex].Equals(existing.Path, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                if (existing.Stored && existing.Exists && _storage is not null)
+                {
+                    if (isMovable && m.Kind == ShortcutMatchKind.VersionUpgrade)
+                    {
+                        var setAside = _storage.SetAside(existing.Path, out string aside);
+                        if (setAside == DesktopStorage.Outcome.InUse) { (lockedPaths ??= new(StringComparer.OrdinalIgnoreCase)).Add(d.ParsingName); continue; }
+                        if (setAside != DesktopStorage.Outcome.Moved) continue;
+
+                        var moveIn = _storage.MoveInAs(d.ParsingName, Path.GetFileName(d.ParsingName), out string newStored);
+                        if (moveIn == DesktopStorage.Outcome.Moved)
+                        {
+                            fenceModel.Items[existing.ItemIndex] = newStored;
+                            replaced.Add(aside);
+                            Log.Info($"Updated shortcut '{Path.GetFileName(d.ParsingName)}' replaced '{Path.GetFileName(existing.Path)}' in the fence.");
+                            _index.Remove(d.ParsingName);
+                            _stored.Remove(existing.Path);
+                            ForgetItemIcon(existing.Path);
+                            ForgetItemIcon(newStored);
+                            claimedSlots.Add((existing.FenceIndex, existing.ItemIndex));
+                            changed = true;
+                            modelMutated = true;
+                        }
+                        else
+                        {
+                            if (!Native.MoveFileEx(aside, existing.Path, 0))
+                                Log.Error($"Could not restore {existing.Path} from {aside} (error {Marshal.GetLastPInvokeError()}).");
+                            if (moveIn == DesktopStorage.Outcome.InUse)
+                                (lockedPaths ??= new(StringComparer.OrdinalIgnoreCase)).Add(d.ParsingName);
+                        }
+                    }
+                    else if (isMovable)
+                    {
+                        var outcome = _storage.ReplaceItem(existing.Path, d.ParsingName, out string aside);
+                        if (outcome == DesktopStorage.Outcome.Moved)
+                        {
+                            replaced.Add(aside);
+                            Log.Info($"Updated shortcut '{Path.GetFileName(d.ParsingName)}' replaced the fenced '{Path.GetFileName(existing.Path)}'.");
+                            _index.Remove(d.ParsingName);
+                            _stored.Remove(existing.Path);
+                            ForgetItemIcon(existing.Path);
+                            claimedSlots.Add((existing.FenceIndex, existing.ItemIndex));
+                            changed = true;
+                        }
+                        else if (outcome == DesktopStorage.Outcome.InUse)
+                            (lockedPaths ??= new(StringComparer.OrdinalIgnoreCase)).Add(d.ParsingName);
+                    }
+                    else
+                    {
+                        // Updater created a Public Desktop shortcut while the old one was stored:
+                        // adopt & park the Public Desktop shortcut in place and recycle the old stored copy.
+                        var setAside = _storage.SetAside(existing.Path, out string aside);
+                        if (setAside == DesktopStorage.Outcome.Moved)
+                        {
+                            fenceModel.Items[existing.ItemIndex] = d.ParsingName;
+                            replaced.Add(aside);
+                            Log.Info($"Updated Public Desktop shortcut '{Path.GetFileName(d.ParsingName)}' replaced the fenced '{Path.GetFileName(existing.Path)}'.");
+                            _stored.Remove(existing.Path);
+                            ForgetItemIcon(existing.Path);
+                            ForgetItemIcon(d.ParsingName);
+                            claimedSlots.Add((existing.FenceIndex, existing.ItemIndex));
+                            changed = true;
+                            modelMutated = true;
+                        }
+                        else if (setAside == DesktopStorage.Outcome.InUse)
+                            (lockedPaths ??= new(StringComparer.OrdinalIgnoreCase)).Add(d.ParsingName);
+                    }
+                }
+                else if (!existing.Exists)
+                {
+                    // Old fenced shortcut (Public Desktop or Storage) was deleted by the installer:
+                    // take over its slot in the fence; StoreFencedDesktopItems or ParkAsync hides it right after.
+                    fenceModel.Items[existing.ItemIndex] = d.ParsingName;
+                    _parkedAt.Remove(existing.Path);
+                    ForgetItemIcon(existing.Path);
+                    ForgetItemIcon(d.ParsingName);
+                    Log.Info($"Recreated shortcut '{Path.GetFileName(d.ParsingName)}' took the slot of removed '{Path.GetFileName(existing.Path)}'.");
+                    claimedSlots.Add((existing.FenceIndex, existing.ItemIndex));
                     changed = true;
+                    modelMutated = true;
+                }
+                else if (DesktopStorage.CanModify(existing.Path))
+                {
+                    // Live parked shortcut that we can recycle without UAC: handle outside _storageLock.
+                    parkedToSwap.Add((existing.FenceIndex, existing.ItemIndex, existing.Path, d.ParsingName));
+                    claimedSlots.Add((existing.FenceIndex, existing.ItemIndex));
                 }
             }
+            if (modelMutated) SaveNow();
         }
+
         // Outside the lock: recycling can show a confirmation (Recycle Bin disabled) that pumps messages.
         foreach (var aside in replaced)
             if (!ShellOps.Recycle(aside) && DesktopStorage.Exists(aside))
             {
                 Log.Error($"Could not recycle the replaced shortcut {aside}; returning it to the desktop.");
-                lock (_storageLock) _storage.MoveOut(aside);
+                if (_storage is not null) lock (_storageLock) _storage.MoveOut(aside);
             }
+
+        if (parkedToSwap.Count > 0)
+        {
+            bool swappedAny = false;
+            foreach (var (fi, ii, oldPath, newPath) in parkedToSwap)
+            {
+                if (!ShellOps.Recycle(oldPath) && DesktopStorage.Exists(oldPath)) continue;
+                lock (_storageLock)
+                {
+                    if (_shutdown || fi >= Document.Fences.Count) continue;
+                    var fm = Document.Fences[fi];
+                    if (ii < fm.Items.Count && fm.Items[ii].Equals(oldPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        fm.Items[ii] = newPath;
+                        _parkedAt.Remove(oldPath);
+                        ForgetItemIcon(oldPath);
+                        ForgetItemIcon(newPath);
+                        Log.Info($"Updated shortcut '{Path.GetFileName(newPath)}' replaced parked '{Path.GetFileName(oldPath)}'.");
+                        swappedAny = true;
+                        changed = true;
+                    }
+                }
+            }
+            if (swappedAny) SaveNow();
+        }
+
         if (changed) { RescanStorage(); MembershipChanged(); }
+        if (lockedPaths is { Count: > 0 } && _shortcutRetryCount < 10)
+        {
+            _shortcutRetryCount++;
+            Native.SetTimer(_host, TimerRefresh, 1000, 0);
+        }
+        else if (lockedPaths is null)
+        {
+            _shortcutRetryCount = 0;
+        }
+        return lockedPaths;
+    }
+
+    private List<FencedShortcutEntry> BuildFencedShortcutEntries()
+    {
+        var entries = new List<FencedShortcutEntry>();
+        for (int fi = 0; fi < Document.Fences.Count; fi++)
+        {
+            var items = Document.Fences[fi].Items;
+            for (int ii = 0; ii < items.Count; ii++)
+            {
+                string path = items[ii];
+                if (!DesktopStorage.IsShortcut(path)) continue;
+                bool exists = DesktopStorage.Exists(path);
+                bool stored = _storage is not null && _storage.IsStored(path);
+                DateTime writeUtc = exists ? SafeLastWriteUtc(path) : default;
+                ShortcutTarget? target = exists ? CachedShortcutTarget(path, writeUtc, out _) : null;
+                bool targetExists = target is not { TargetPath.Length: > 0 } t
+                    || !Path.IsPathRooted(t.TargetPath)
+                    || DesktopStorage.Exists(t.TargetPath);
+                entries.Add(new FencedShortcutEntry(fi, ii, path, exists, stored, writeUtc, target, targetExists));
+            }
+        }
+        return entries;
+    }
+
+    private ShortcutTarget? CachedShortcutTarget(string path, DateTime writeUtc, out bool locked)
+    {
+        locked = false;
+        long ticks = writeUtc.Ticks;
+        if (_shortcutTargetCache.TryGetValue(path, out var hit) && hit.WriteTicks == ticks) return hit.Target;
+        var target = ShellOps.ReadShortcutTarget(path, out locked);
+        if (!locked) _shortcutTargetCache[path] = (ticks, target);
+        return target;
+    }
+
+    private static (bool Differs, bool Locked) CompareShortcutContent(string a, string b)
+    {
+        bool differs = DesktopStorage.TryContentDiffers(a, b, out bool locked);
+        return (differs, locked);
+    }
+
+    private void RefreshModifiedFencedIcons()
+    {
+        bool forgot = false;
+        foreach (var m in Document.Fences)
+        {
+            foreach (var p in m.Items)
+            {
+                if (!DesktopStorage.Exists(p)) continue;
+                long ticks = SafeLastWriteUtc(p).Ticks;
+                if (_fencedWriteTicks.TryGetValue(p, out long prev) && prev != ticks)
+                {
+                    ForgetItemIcon(p);
+                    forgot = true;
+                }
+                _fencedWriteTicks[p] = ticks;
+            }
+        }
+        if (forgot) InvalidateAll();
+    }
+
+    private void ForgetItemIcon(string path)
+    {
+        Renderer.ForgetIcon(path);
+        _iconPending.RemoveWhere(k => k.Item1.Equals(path, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static DateTime SafeLastWriteUtc(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) return File.GetLastWriteTimeUtc(path);
+            if (Directory.Exists(path)) return Directory.GetLastWriteTimeUtc(path);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return default;
+    }
+
+    private static FileStamp CaptureStamp(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                var di = new DirectoryInfo(path);
+                return new FileStamp(true, true, 0, di.LastWriteTimeUtc.Ticks);
+            }
+            if (File.Exists(path))
+            {
+                var fi = new FileInfo(path);
+                return new FileStamp(true, false, fi.Length, fi.LastWriteTimeUtc.Ticks);
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return default;
     }
 
     /// <summary>Startup: anything in storage that no fence claims (e.g. after a crash) goes back to the desktop.</summary>
@@ -820,6 +1130,197 @@ internal sealed unsafe class FenceManager : IDisposable
 
     public void Adopt(IReadOnlyList<string> names, FenceWindow fence, int index) => AdoptCore(names, fence, index);
 
+    /// <summary>
+    /// Adopts items dragged from the desktop into a fence. When any dropped file or folder shares a
+    /// name with a live stored item, prompts the user (Replace / Keep both / Skip) right after OLE
+    /// Drop returns so Explorer's drag loop is never stalled by a modal dialog.
+    /// </summary>
+    public void AdoptFromDesktop(IReadOnlyList<string> names, FenceWindow fence, int index)
+    {
+        if (_storage is null) { AdoptCore(names, fence, index); return; }
+        bool hasLiveConflict = false;
+        foreach (var n in names)
+        {
+            if (!IsFileSystemPath(n)) continue;
+            string fileName = Path.GetFileName(n);
+            if (string.IsNullOrEmpty(fileName)) continue;
+            string storedTarget = Path.Combine(_storage.Dir, fileName);
+            if (!storedTarget.Equals(n, StringComparison.OrdinalIgnoreCase) && DesktopStorage.Exists(storedTarget))
+            {
+                hasLiveConflict = true;
+                break;
+            }
+        }
+        if (!hasLiveConflict)
+        {
+            ClearDeadStoredClaims(names);
+            AdoptCore(names, fence, index);
+            return;
+        }
+        var copy = names.ToList();
+        _ui.Post(_ => ResolveDesktopConflictsAndAdopt(copy, fence, index), null);
+    }
+
+    private static bool IsFileSystemPath(string path)
+    {
+        try { return Path.IsPathRooted(path); }
+        catch (ArgumentException) { return false; }
+    }
+
+    private void ClearDeadStoredClaims(IEnumerable<string> incomingNames)
+    {
+        if (_storage is null) return;
+        foreach (var n in incomingNames)
+        {
+            if (!IsFileSystemPath(n)) continue;
+            string fileName = Path.GetFileName(n);
+            if (string.IsNullOrEmpty(fileName)) continue;
+            string storedTarget = Path.Combine(_storage.Dir, fileName);
+            if (DesktopStorage.Exists(storedTarget)) continue;
+            foreach (var m in Document.Fences)
+                m.Items.RemoveAll(x => x.Equals(storedTarget, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    private void ResolveDesktopConflictsAndAdopt(List<string> names, FenceWindow fence, int index)
+    {
+        if (_shutdown || _storage is null || !_fences.Contains(fence)) return;
+
+        int remainingConflicts = 0;
+        foreach (var n in names)
+        {
+            if (!IsFileSystemPath(n)) continue;
+            string fn = Path.GetFileName(n);
+            if (string.IsNullOrEmpty(fn)) continue;
+            string st = Path.Combine(_storage.Dir, fn);
+            if (!st.Equals(n, StringComparison.OrdinalIgnoreCase) && DesktopStorage.Exists(st))
+                remainingConflicts++;
+        }
+
+        ConflictAction? batchAction = null;
+        var toAdopt = new List<string>();
+        var asidesToRecycle = new List<string>();
+        var inUse = new List<string>();
+        bool replacedAny = false;
+
+        foreach (var n in names)
+        {
+            if (_shutdown || !_fences.Contains(fence)) return;
+            string fileName = IsFileSystemPath(n) ? Path.GetFileName(n) : "";
+            string storedTarget = string.IsNullOrEmpty(fileName) ? "" : Path.Combine(_storage.Dir, fileName);
+
+            if (storedTarget.Length > 0 && !storedTarget.Equals(n, StringComparison.OrdinalIgnoreCase) && DesktopStorage.Exists(storedTarget))
+            {
+                if (!DesktopStorage.Exists(n)) continue;
+                var owner = Document.Fences.FirstOrDefault(m => m.Items.Contains(storedTarget, StringComparer.OrdinalIgnoreCase));
+                ConflictAction action;
+                if (batchAction is { } cached) action = cached;
+                else
+                {
+                    string uniqueName = Path.GetFileName(_storage.UniqueName(_storage.Dir, fileName));
+                    var choice = ConflictPrompt(new NameConflict(n, storedTarget, owner?.Title, fence.Model.Title, uniqueName, remainingConflicts));
+                    action = choice.Action;
+                    if (choice.ApplyToAll) batchAction = action;
+                }
+                remainingConflicts = Math.Max(0, remainingConflicts - 1);
+
+                switch (action)
+                {
+                    case ConflictAction.Replace:
+                        if (_storage.IsMovable(n))
+                        {
+                            lock (_storageLock)
+                            {
+                                if (_shutdown) return;
+                                var outcome = _storage.ReplaceItem(storedTarget, n, out string aside);
+                                if (outcome == DesktopStorage.Outcome.Moved)
+                                {
+                                    asidesToRecycle.Add(aside);
+                                    _index.Remove(n);
+                                    _parkedAt.Remove(n);
+                                    _stored.Remove(storedTarget);
+                                    ForgetItemIcon(storedTarget);
+                                    replacedAny = true;
+                                    if (!fence.Model.Items.Contains(storedTarget, StringComparer.OrdinalIgnoreCase))
+                                        toAdopt.Add(storedTarget);
+                                }
+                                else inUse.Add(n);
+                            }
+                        }
+                        else
+                        {
+                            lock (_storageLock)
+                            {
+                                if (_shutdown) return;
+                                var outcome = _storage.SetAside(storedTarget, out string aside);
+                                if (outcome == DesktopStorage.Outcome.Moved)
+                                {
+                                    asidesToRecycle.Add(aside);
+                                    int sameIdx = fence.Model.Items.FindIndex(x => x.Equals(storedTarget, StringComparison.OrdinalIgnoreCase));
+                                    if (sameIdx >= 0)
+                                    {
+                                        fence.Model.Items[sameIdx] = n;
+                                        foreach (var m in Document.Fences)
+                                            if (m != fence.Model) m.Items.RemoveAll(x => x.Equals(storedTarget, StringComparison.OrdinalIgnoreCase));
+                                    }
+                                    else
+                                    {
+                                        foreach (var m in Document.Fences)
+                                            m.Items.RemoveAll(x => x.Equals(storedTarget, StringComparison.OrdinalIgnoreCase));
+                                        toAdopt.Add(n);
+                                    }
+                                    _stored.Remove(storedTarget);
+                                    ForgetItemIcon(storedTarget);
+                                    ForgetItemIcon(n);
+                                    replacedAny = true;
+                                }
+                                else inUse.Add(storedTarget);
+                            }
+                        }
+                        break;
+                    case ConflictAction.KeepBoth:
+                        toAdopt.Add(n);
+                        break;
+                    case ConflictAction.Skip:
+                        break;
+                }
+            }
+            else
+            {
+                ClearDeadStoredClaims([n]);
+                toAdopt.Add(n);
+            }
+        }
+
+        foreach (var aside in asidesToRecycle)
+            if (!ShellOps.Recycle(aside) && DesktopStorage.Exists(aside))
+            {
+                Log.Error($"Could not recycle the replaced item {aside}; returning it to the desktop.");
+                lock (_storageLock) _storage.MoveOut(aside);
+            }
+
+        if (replacedAny)
+        {
+            SaveNow();
+            RescanStorage();
+            MembershipChanged();
+            var stray = FencedOnDesktop()
+                .Where(x => !_parkedAt.TryGetValue(x.Item.ParsingName, out var at) || !Same(at, x.Item.Position))
+                .ToList();
+            if (stray.Count > 0) _ = ParkAsync(stray);
+        }
+        if (toAdopt.Count > 0) AdoptCore(toAdopt, fence, index);
+        if (inUse.Count > 0) ReportInUse(inUse, fence.Hwnd);
+    }
+
+    public void OnExternalDragOut(IReadOnlyList<string> names)
+    {
+        if (names.Count == 0) return;
+        _dragOutWatch = names.ToList();
+        _dragOutWatchUntil = Environment.TickCount64 + 3000;
+        RequestRefresh();
+    }
+
     private void AdoptCore(IReadOnlyList<string> names, FenceWindow fence, int index)
     {
         var target = fence.Model;
@@ -1084,10 +1585,21 @@ internal sealed unsafe class FenceManager : IDisposable
         return 1;
     }
 
-    public bool IsCursorOverBareDesktop()
+    public bool IsCursorOverBareDesktop(nint dataObject, uint lastDropEffect)
     {
         Native.GetCursorPos(out var pt);
-        return DesktopWindows.IsDesktopSurface(Native.WindowFromPoint(pt), Desktop);
+        bool onSurface = DesktopWindows.IsDesktopSurface(Native.WindowFromPoint(pt), Desktop);
+        if (!onSurface) return false;
+        bool dropHighlighted = DesktopWindows.HasDropHighlightedItem(Desktop.ListView);
+        int imgType = -1;
+        string? insert = null;
+        if (ShellOps.TryReadDropDescription(dataObject, out int t, out string ins))
+        {
+            imgType = t;
+            insert = ins;
+        }
+        return DropTargetClassifier.IsBareDesktopRelease(
+            onSurface, dropHighlighted, lastDropEffect, imgType, insert, ShellOps.DesktopDisplayName());
     }
 
     // ---- icons & rendering -----------------------------------------------------------------
@@ -1193,15 +1705,29 @@ internal sealed unsafe class FenceManager : IDisposable
         var names = ShellOps.NamesFromDataObject(data);
         RescanStorage();
         var before = ArrivalPool().ToList();
+        var expected = _extDrop.ExpectedNames(names).ToList();
+        var preExisting = new Dictionary<string, FileStamp>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in expected)
+        {
+            if (before.Contains(p, StringComparer.OrdinalIgnoreCase)) preExisting[p] = CaptureStamp(p);
+            else if (!DesktopStorage.Exists(p))
+            {
+                // Drop dead ghost entries for this path so another fence doesn't hijack a newly dropped file.
+                foreach (var m in Document.Fences)
+                    m.Items.RemoveAll(x => x.Equals(p, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        long startedSeq = _shellEventSeq;
+
         uint eff = _extDrop.Drop(data, keys, pt, allowed);
         // Do NOT gate on the returned effect: for an optimized move (same drive, the usual case when
         // dragging from an Explorer folder) the shell performs the move itself, asynchronously, and
         // reports DROPEFFECT_NONE so the source won't delete anything. Watching for arrivals is
         // always safe: only items that actually appear on the desktop, at most as many as were
         // dropped, within the time window, are adopted.
-        var expected = _extDrop.ExpectedNames(names).ToList();
-        _arrivals.Add((new ArrivalMatcher(before, expected, names.Count > 0 ? names.Count : null,
-            Environment.TickCount64), fence, index));
+        _arrivals.Add(new PendingArrival(
+            new ArrivalMatcher(before, expected, names.Count > 0 ? names.Count : null, Environment.TickCount64),
+            fence, index, preExisting, startedSeq));
         RequestRefresh();
         return eff;
     }
