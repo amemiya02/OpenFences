@@ -55,6 +55,52 @@ public sealed record NameConflict(
     int RemainingConflicts);
 
 /// <summary>
+/// Filters shell rename notifications (SHCNE_RENAMEITEM / SHCNE_RENAMEFOLDER) so internal
+/// set-aside renames (used while replacing a stored item), cross-folder moves, and stale atomic
+/// save-backup renames never overwrite a fence entry with a deleted temporary path.
+/// </summary>
+public sealed class ShellRenameGuard
+{
+    private readonly List<(string From, string To, long ExpiresMs)> _suppressed = [];
+
+    public void Suppress(string from, string to, long nowMs, long ttlMs = 30_000)
+    {
+        Prune(nowMs);
+        _suppressed.Add((from, to, nowMs + ttlMs));
+    }
+
+    public bool ShouldFollow(string oldPath, string newPath, Func<string, bool> exists, long nowMs)
+    {
+        Prune(nowMs);
+        // Keep entries until expiry: ChangeWatcher receives both InterruptLevel and ShellLevel
+        // notifications, so the same internal rename can be delivered twice.
+        for (int i = 0; i < _suppressed.Count; i++)
+        {
+            var s = _suppressed[i];
+            if (string.Equals(s.From, oldPath, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(s.To, newPath, StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        // Only follow renames within the same folder; a cross-folder move is not a rename.
+        if (!string.Equals(DirOf(oldPath), DirOf(newPath), StringComparison.OrdinalIgnoreCase))
+            return false;
+        // Stale rename (e.g. set-aside + recycle, or editor atomic backup rename): the original
+        // path is still alive while the renamed destination is already gone.
+        if (exists(oldPath) && !exists(newPath))
+            return false;
+        return true;
+    }
+
+    private void Prune(long nowMs) => _suppressed.RemoveAll(s => s.ExpiresMs <= nowMs);
+
+    private static string DirOf(string path)
+    {
+        try { return Path.TrimEndingDirectorySeparator(Path.GetDirectoryName(path) ?? ""); }
+        catch (ArgumentException) { return ""; }
+    }
+}
+
+/// <summary>
 /// After an external drop, decides which newly appeared desktop items came from that drop.
 /// Expected names (predicted from the source) are taken first. Then any other item that appeared
 /// since the drop and is in no fence is taken, up to the number of dropped items: that covers

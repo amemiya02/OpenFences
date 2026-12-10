@@ -479,4 +479,154 @@ public sealed class BugFixTests : IDisposable
         Assert.NotNull(match);
         Assert.Equal(ShortcutMatchKind.SameTarget, match.Value.Kind);
     }
+
+    // ---- Bug 4 (v0.1.7): SetAside SHCNE_RENAMEITEM hijacking fence entry to "(old)" -------
+
+    [Fact]
+    public void ShellRenameGuard_SuppressesInternalAsideRenamesEvenOnDuplicateEvents()
+    {
+        var guard = new ShellRenameGuard();
+        string stored = Path.Combine(_store, "Telegram.lnk");
+        string aside = Path.Combine(_store, "Telegram (old).lnk");
+        File.WriteAllText(stored, "updated");
+
+        guard.Suppress(stored, aside, nowMs: 1000);
+
+        // Both InterruptLevel and ShellLevel notifications for the same SetAside rename must be ignored.
+        Assert.False(guard.ShouldFollow(stored, aside, exists: DesktopStorage.Exists, nowMs: 1050));
+        Assert.False(guard.ShouldFollow(stored, aside, exists: DesktopStorage.Exists, nowMs: 1100));
+
+        // Even after suppression expires, a stale rename where original still exists and destination is gone is ignored.
+        Assert.False(guard.ShouldFollow(stored, aside, exists: DesktopStorage.Exists, nowMs: 60_000));
+    }
+
+    [Fact]
+    public void ShellRenameGuard_AllowsGenuineSameFolderRenameAndRejectsCrossFolderMove()
+    {
+        var guard = new ShellRenameGuard();
+        string oldPath = Path.Combine(_store, "old.txt");
+        string newPath = Path.Combine(_store, "new.txt");
+        File.WriteAllText(newPath, "renamed");
+
+        Assert.True(guard.ShouldFollow(oldPath, newPath, exists: DesktopStorage.Exists, nowMs: 1000));
+
+        string otherDir = Path.Combine(_desk, "new.txt");
+        File.WriteAllText(otherDir, "moved");
+        Assert.False(guard.ShouldFollow(oldPath, otherDir, exists: DesktopStorage.Exists, nowMs: 1000));
+    }
+
+    [Fact]
+    public void DesktopStorage_SetAside_UsesCleanOldNameAndReportsInternalRename()
+    {
+        string stored = Path.Combine(_store, "Telegram.lnk");
+        File.WriteAllText(stored, "v1");
+        var recorded = new List<(string From, string To)>();
+        _storage.OnInternalRename = (from, to) => recorded.Add((from, to));
+
+        var outcome = _storage.SetAside(stored, out string aside);
+        Assert.Equal(DesktopStorage.Outcome.Moved, outcome);
+        Assert.Equal(Path.Combine(_store, "Telegram (old).lnk"), aside);
+        Assert.Equal([(stored, aside)], recorded);
+
+        // Rollback via RestoreAside also reports the reverse internal rename.
+        Assert.True(_storage.RestoreAside(aside, stored));
+        Assert.Equal([(stored, aside), (aside, stored)], recorded);
+        Assert.True(File.Exists(stored));
+        Assert.False(File.Exists(aside));
+    }
+
+    [Theory]
+    [InlineData(@"C:\Store\Telegram (old) (2).lnk", @"C:\Store\Telegram.lnk")]
+    [InlineData(@"C:\Store\Telegram (old).lnk", @"C:\Store\Telegram.lnk")]
+    [InlineData(@"C:\Store\My Folder (old)", @"C:\Store\My Folder")]
+    [InlineData(@"C:\Store\My Folder (old) (3)", @"C:\Store\My Folder")]
+    [InlineData(@"C:\Store\Telegram.lnk", null)]
+    [InlineData(@"C:\Store\old.lnk", null)]
+    [InlineData(@"C:\Store\App (2).lnk", null)]
+    public void DesktopStorage_TryStripAsideSuffix_ExtractsOriginalPath(string path, string? expected)
+    {
+        bool ok = DesktopStorage.TryStripAsideSuffix(path, out string original);
+        Assert.Equal(expected is not null, ok);
+        if (expected is not null) Assert.Equal(expected, original);
+    }
+
+    [Fact]
+    public void DesktopStorage_RepairCorruptedAsideEntries_HealsBothInStorageAndEjectedToDesktop()
+    {
+        // Case 1: file still sits unclaimed in storage while layout entry was hijacked to "(old) (2)".
+        string inStore = Path.Combine(_store, "Telegram.lnk");
+        File.WriteAllText(inStore, "updated");
+        var fence1 = new List<string> { Path.Combine(_store, "Telegram (old) (2).lnk") };
+        int healed1 = _storage.RepairCorruptedAsideEntries([fence1]);
+        Assert.Equal(1, healed1);
+        Assert.Equal([inStore], fence1);
+
+        // Case 2: file was already ejected to Desktop on a prior boot while layout still has "(old) (2)".
+        string onDesk = Path.Combine(_desk, "Discord.lnk");
+        File.WriteAllText(onDesk, "ejected");
+        var fence2 = new List<string> { Path.Combine(_store, "Discord (old) (2).lnk") };
+        int healed2 = _storage.RepairCorruptedAsideEntries([fence2]);
+        Assert.Equal(1, healed2);
+        Assert.Equal([onDesk], fence2);
+    }
+
+    // ---- Bug 5 (v0.1.7): Self-updater failing on locked .old backup -----------------------
+
+    [Fact]
+    public void Updater_SwapExecutable_SucceedsWhenDefaultOldBackupIsLocked()
+    {
+        string appDir = Directory.CreateDirectory(Path.Combine(_root, "App")).FullName;
+        string current = Path.Combine(appDir, "OpenFences.exe");
+        string lockedOld = current + ".old";
+        string staged = Path.Combine(_root, "staged.exe");
+        File.WriteAllText(current, "v0.1.6");
+        File.WriteAllText(lockedOld, "v0.1.5-locked");
+        File.WriteAllText(staged, "v0.1.7");
+
+        using (new FileStream(lockedOld, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            bool ok = OpenFences.App.Updater.SwapExecutable(current, staged, out string backup);
+            Assert.True(ok);
+            Assert.Equal("v0.1.7", File.ReadAllText(current));
+            Assert.Equal(current + ".old.2", backup);
+            Assert.Equal("v0.1.6", File.ReadAllText(backup));
+        }
+    }
+
+    [Fact]
+    public void Updater_SwapExecutable_RollsBackWhenStagedMissing()
+    {
+        string appDir = Directory.CreateDirectory(Path.Combine(_root, "AppRollback")).FullName;
+        string current = Path.Combine(appDir, "OpenFences.exe");
+        File.WriteAllText(current, "v0.1.6");
+
+        bool ok = OpenFences.App.Updater.SwapExecutable(current, Path.Combine(_root, "missing.exe"), out _);
+        Assert.False(ok);
+        Assert.Equal("v0.1.6", File.ReadAllText(current));
+        Assert.False(File.Exists(current + ".old"));
+    }
+
+    [Fact]
+    public void Updater_CleanupBackups_RemovesAllUnlockedOldFiles()
+    {
+        string appDir = Directory.CreateDirectory(Path.Combine(_root, "AppClean")).FullName;
+        string current = Path.Combine(appDir, "OpenFences.exe");
+        File.WriteAllText(current, "v0.1.7");
+        File.WriteAllText(current + ".old", "v0.1.5");
+        File.WriteAllText(current + ".old.2", "v0.1.6");
+        string locked = current + ".old.3";
+        File.WriteAllText(locked, "locked");
+
+        using (new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            OpenFences.App.Updater.CleanupBackups(current);
+            Assert.True(File.Exists(current));
+            Assert.False(File.Exists(current + ".old"));
+            Assert.False(File.Exists(current + ".old.2"));
+            Assert.True(File.Exists(locked));
+        }
+
+        OpenFences.App.Updater.CleanupBackups(current);
+        Assert.False(File.Exists(locked));
+    }
 }

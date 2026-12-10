@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] - 2026-12-10
+
+### Fixed
+- **Replaced shortcuts or files no longer vanish from their fence and reappear on the desktop at next sign-in.**
+  - When replacing a stored item (`SetAside`), `StorageWatcher` delivered Windows' asynchronous
+    `SHCNE_RENAMEITEM` (`item` → `item (old)`) back into `OnShellChange`, which mistook it for a
+    user rename and rewrote the fence entry to the recycled `(old)` filename. The real file was
+    then left unclaimed in storage and ejected back to the desktop on the next boot.
+  - `ShellRenameGuard` now suppresses internal set-aside/rollback renames (including duplicate
+    interrupt/shell notifications), ignores cross-folder moves, and rejects stale atomic-save
+    renames where the original path still exists while the destination is gone.
+  - Startup reconciliation automatically heals layouts already corrupted with dead `(old)` /
+    `(old) (2)` entries by re-attaching them to the live item in storage or back from the desktop.
+- **Self-update no longer fails with a false "no write access" error or stalls on duplicate dialogs.**
+  - Under `NOTIFYICON_VERSION_4`, clicking the tray icon fired both legacy mouse-up and v4
+    notification events, opening duplicate menus and allowing stacked update prompts that blocked
+    the old process from exiting after the first swap succeeded.
+  - Tray handling now responds once per click (`WM_CONTEXTMENU` / `NIN_SELECT` / `NIN_KEYSELECT`)
+    with re-entrancy guards across menu, check, prompt, and install; once the new binary is
+    launched, the old process removes its tray icon, cancels active menus, and exits cleanly.
+  - `Updater.SwapExecutable` falls back to `.old.2`, `.old.3`, … if a leftover `.old` backup is
+    locked, rolls back cleanly on copy or launch failure, and cleans up all leftover `.old*`
+    backups on both update completion and normal startup.
+
 ## [0.1.6] - 2026-12-09
 
 ### Fixed
@@ -227,6 +251,7 @@ First public preview.
 - After Explorer restarts, fences reattach automatically, but this path has had less real-world
   testing than the others.
 
+[0.1.7]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.7
 [0.1.6]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.6
 [0.1.5]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.5
 [0.1.4]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.4

@@ -47,6 +47,7 @@ internal sealed unsafe class FenceManager : IDisposable
     private readonly Dictionary<string, long> _lastShellEvent = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _fencedWriteTicks = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (long WriteTicks, ShortcutTarget? Target)> _shortcutTargetCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ShellRenameGuard _renameGuard = new();
     private long _shellEventSeq;
     private int _shortcutRetryCount;
     private List<string>? _dragOutWatch;
@@ -143,6 +144,7 @@ internal sealed unsafe class FenceManager : IDisposable
             if (_storage is not null)
             {
                 _storage.IsClaimed = IsFenced;
+                _storage.OnInternalRename = (from, to) => _renameGuard.Suppress(from, to, Environment.TickCount64);
                 ReconcileStorage();
                 _extDrop.TargetDir = _storage.Dir;
                 if (Watcher is not null) StorageWatcher = new ChangeWatcher(_host, Watcher.Message, _storage.Dir);
@@ -369,13 +371,25 @@ internal sealed unsafe class FenceManager : IDisposable
         switch (c.Event)
         {
             case ChangeWatcher.SHCNE_RENAMEITEM or ChangeWatcher.SHCNE_RENAMEFOLDER when c.Name1 is not null && c.Name2 is not null:
-                foreach (var m in Document.Fences)
+                if (_renameGuard.ShouldFollow(c.Name1, c.Name2, DesktopStorage.Exists, Environment.TickCount64))
                 {
-                    int i = m.Items.FindIndex(n => n.Equals(c.Name1, StringComparison.OrdinalIgnoreCase));
-                    if (i >= 0) { m.Items[i] = c.Name2; ScheduleSave(); }
+                    foreach (var m in Document.Fences)
+                    {
+                        int i = m.Items.FindIndex(n => n.Equals(c.Name1, StringComparison.OrdinalIgnoreCase));
+                        if (i < 0) continue;
+                        // Avoid duplicating if another entry already points to the destination name.
+                        for (int j = m.Items.Count - 1; j >= 0; j--)
+                            if (j != i && m.Items[j].Equals(c.Name2, StringComparison.OrdinalIgnoreCase))
+                            {
+                                m.Items.RemoveAt(j);
+                                if (j < i) i--;
+                            }
+                        m.Items[i] = c.Name2;
+                        ScheduleSave();
+                    }
+                    if (_parkedAt.Remove(c.Name1, out var at)) _parkedAt[c.Name2] = at;
+                    ForgetItemIcon(c.Name1);
                 }
-                if (_parkedAt.Remove(c.Name1, out var at)) _parkedAt[c.Name2] = at;
-                Renderer.ForgetIcon(c.Name1);
                 _lastShellEvent[c.Name2] = ++_shellEventSeq;
                 break;
             case ChangeWatcher.SHCNE_CREATE or ChangeWatcher.SHCNE_MKDIR when c.Name1 is not null:
@@ -557,8 +571,7 @@ internal sealed unsafe class FenceManager : IDisposable
                         }
                         else
                         {
-                            if (!Native.MoveFileEx(aside, existing.Path, 0))
-                                Log.Error($"Could not restore {existing.Path} from {aside} (error {Marshal.GetLastPInvokeError()}).");
+                            _storage.RestoreAside(aside, existing.Path);
                             if (moveIn == DesktopStorage.Outcome.InUse)
                                 (lockedPaths ??= new(StringComparer.OrdinalIgnoreCase)).Add(d.ParsingName);
                         }
@@ -772,6 +785,7 @@ internal sealed unsafe class FenceManager : IDisposable
         if (_storage is null) return;
         lock (_storageLock)
         {
+            int repaired = _storage.RepairCorruptedAsideEntries(Document.Fences.Select(m => m.Items));
             var claimed = new HashSet<string>(Document.Fences.SelectMany(m => m.Items), StringComparer.OrdinalIgnoreCase);
             int n = 0, resumed = 0;
             foreach (var p in _storage.List())
@@ -788,7 +802,9 @@ internal sealed unsafe class FenceManager : IDisposable
                 }
                 else if (_storage.MoveOut(p) is not null) n++;
             }
-            if (resumed > 0) { Log.Info($"Re-attached {resumed} stored item(s) to their fence after an interrupted move."); SaveNow(); }
+            if (repaired > 0) Log.Info($"Repaired {repaired} corrupted '(old)' fence entry/entries.");
+            if (resumed > 0) Log.Info($"Re-attached {resumed} stored item(s) to their fence after an interrupted move.");
+            if (repaired > 0 || resumed > 0) SaveNow();
             if (n > 0) Log.Info($"Moved {n} unclaimed item(s) from the storage folder back to the desktop.");
         }
     }

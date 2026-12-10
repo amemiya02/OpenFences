@@ -91,13 +91,16 @@ internal sealed unsafe class AppHost : Win32Window
 
     private const nuint TimerUpdateCheck = 50, TimerAutoStart = 51;
     private ReleaseInfo? _available;
-    private bool _updating;
+    private bool _checking, _prompting, _updating, _restarting, _trayMenuOpen;
 
     private async Task CheckForUpdatesAsync(bool interactive)
     {
+        if (_checking || _updating || _restarting) return;
+        _checking = true;
         try
         {
             var latest = await Updater.GetLatestAsync();
+            if (_restarting) return;
             _mgr.Document.LastUpdateCheck = DateTimeOffset.UtcNow;
             _mgr.ScheduleSave();
             if (latest is not null && Updater.IsNewer(latest.Version, Updater.Current))
@@ -114,33 +117,47 @@ internal sealed unsafe class AppHost : Win32Window
         catch (Exception ex)
         {
             Log.Error("Update check failed", ex);
-            if (interactive) Message($"Couldn't check for updates:\n{ex.Message}", Native.MB_ICONWARNING);
+            if (interactive && !_restarting) Message($"Couldn't check for updates:\n{ex.Message}", Native.MB_ICONWARNING);
         }
+        finally { _checking = false; }
     }
 
     private void PromptUpdate()
     {
-        if (_available is not { } rel || _updating) return;
-        int r = Message(
-            $"OpenFences {rel.Version.ToString(3)} is available (you have {Updater.Current.ToString(3)}).\n\n" +
-            "Yes — download, verify and install now (OpenFences restarts; your fences stay)\n" +
-            "No — skip this version\n" +
-            "Cancel — remind me later",
-            Native.MB_YESNOCANCEL | Native.MB_ICONINFORMATION);
+        if (_available is not { } rel || _updating || _prompting || _restarting) return;
+        _prompting = true;
+        int r;
+        try
+        {
+            r = Message(
+                $"OpenFences {rel.Version.ToString(3)} is available (you have {Updater.Current.ToString(3)}).\n\n" +
+                "Yes — download, verify and install now (OpenFences restarts; your fences stay)\n" +
+                "No — skip this version\n" +
+                "Cancel — remind me later",
+                Native.MB_YESNOCANCEL | Native.MB_ICONINFORMATION);
+        }
+        finally { _prompting = false; }
+        if (_restarting || _updating) return;
         if (r == Native.IDYES) _ = InstallUpdateAsync(rel);
         else if (r == Native.IDNO) { _mgr.Document.SkippedVersion = rel.Tag; _mgr.ScheduleSave(); _available = null; }
     }
 
     private async Task InstallUpdateAsync(ReleaseInfo rel)
     {
+        if (_updating || _restarting) return;
         _updating = true;
         try
         {
             string staged = await Updater.DownloadAndVerifyAsync(rel);
+            if (_restarting) return;
             if (Updater.SwapAndRelaunch(staged))
             {
+                _restarting = true;
                 Log.Info($"Installing {rel.Tag}; restarting.");
+                RemoveTrayIcon();
+                Native.SendMessageW(Hwnd, Native.WM_CANCELMODE, 0, 0);
                 Native.PostQuitMessage(0); // normal shutdown restores the desktop; the new exe waits for us
+                Native.PostMessageW(Hwnd, Native.WM_CLOSE, 0, 0);
                 return;
             }
             Message("OpenFences can't update itself in its current folder (no write access).\nThe download page will open instead.", Native.MB_ICONWARNING);
@@ -149,9 +166,12 @@ internal sealed unsafe class AppHost : Win32Window
         catch (Exception ex)
         {
             Log.Error("Update failed", ex);
-            Message($"The update failed and nothing was changed:\n{ex.Message}", Native.MB_ICONWARNING);
+            if (!_restarting) Message($"The update failed and nothing was changed:\n{ex.Message}", Native.MB_ICONWARNING);
         }
-        finally { _updating = false; }
+        finally
+        {
+            if (!_restarting) _updating = false;
+        }
     }
 
     private int Message(string text, uint flags)
@@ -211,9 +231,12 @@ internal sealed unsafe class AppHost : Win32Window
                 return 0;
             case WM_TRAY:
             {
+                if (_restarting) return 0;
                 uint ev = (uint)Native.LoWord(l);
+                // Under NOTIFYICON_VERSION_4, Windows sends WM_LBUTTONUP + NIN_SELECT and
+                // WM_RBUTTONUP + WM_CONTEXTMENU for a single click: handle only the v4 events.
                 if (ev == Native.NIN_BALLOONUSERCLICK) PromptUpdate();
-                else if (ev is Native.WM_RBUTTONUP or Native.WM_CONTEXTMENU or Native.NIN_SELECT or Native.NIN_KEYSELECT or Native.WM_LBUTTONUP)
+                else if (ev is Native.WM_CONTEXTMENU or Native.NIN_SELECT or Native.NIN_KEYSELECT)
                     ShowTrayMenu();
                 return 0;
             }
@@ -282,29 +305,40 @@ internal sealed unsafe class AppHost : Win32Window
 
     private void ShowTrayMenu()
     {
+        if (_trayMenuOpen || _restarting) return;
+        _trayMenuOpen = true;
         nint m = Native.CreatePopupMenu();
-        if (_available is { } upd)
+        int cmd;
+        try
         {
-            Native.AppendMenuW(m, 0, 20, $"Update to {upd.Version.ToString(3)} available…");
+            if (_available is { } upd)
+            {
+                Native.AppendMenuW(m, _updating || _prompting ? Native.MF_GRAYED : 0, 20, $"Update to {upd.Version.ToString(3)} available…");
+                Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
+            }
+            Native.AppendMenuW(m, 0, 1, "New fence");
+            Native.AppendMenuW(m, _mgr.FencesVisible ? Native.MF_CHECKED : 0, 2, "Show fences");
+            Native.AppendMenuW(m, _mgr.Document.HoverPeek ? Native.MF_CHECKED : 0, 3, "Peek rolled-up fences on hover");
+            Native.AppendMenuW(m, 0, 4, "Refresh desktop icons");
             Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-        }
-        Native.AppendMenuW(m, 0, 1, "New fence");
-        Native.AppendMenuW(m, _mgr.FencesVisible ? Native.MF_CHECKED : 0, 2, "Show fences");
-        Native.AppendMenuW(m, _mgr.Document.HoverPeek ? Native.MF_CHECKED : 0, 3, "Peek rolled-up fences on hover");
-        Native.AppendMenuW(m, 0, 4, "Refresh desktop icons");
-        Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-        Native.AppendMenuW(m, AutoStart.IsEnabled ? Native.MF_CHECKED : 0, 6, "Start with Windows");
-        Native.AppendMenuW(m, 0, 5, "Open settings folder");
-        Native.AppendMenuW(m, _updating ? Native.MF_GRAYED : 0, 21, _updating ? "Updating…" : "Check for updates");
-        Native.AppendMenuW(m, _mgr.Document.CheckForUpdates ? Native.MF_CHECKED : 0, 22, "Check for updates automatically");
-        Native.AppendMenuW(m, 0, 7, $"About OpenFences {Updater.Current.ToString(3)}");
-        Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-        Native.AppendMenuW(m, 0, 9, "Exit (icons stay where the fences were)");
+            Native.AppendMenuW(m, AutoStart.IsEnabled ? Native.MF_CHECKED : 0, 6, "Start with Windows");
+            Native.AppendMenuW(m, 0, 5, "Open settings folder");
+            Native.AppendMenuW(m, _updating || _checking ? Native.MF_GRAYED : 0, 21, _updating ? "Updating…" : _checking ? "Checking…" : "Check for updates");
+            Native.AppendMenuW(m, _mgr.Document.CheckForUpdates ? Native.MF_CHECKED : 0, 22, "Check for updates automatically");
+            Native.AppendMenuW(m, 0, 7, $"About OpenFences {Updater.Current.ToString(3)}");
+            Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
+            Native.AppendMenuW(m, 0, 9, "Exit (icons stay where the fences were)");
 
-        Native.GetCursorPos(out var pt);
-        Native.SetForegroundWindow(Hwnd); // required so the menu closes when clicking elsewhere
-        int cmd = Native.TrackPopupMenuEx(m, Native.TPM_RETURNCMD | Native.TPM_RIGHTBUTTON, pt.X, pt.Y, Hwnd, 0);
-        Native.DestroyMenu(m);
+            Native.GetCursorPos(out var pt);
+            Native.SetForegroundWindow(Hwnd); // required so the menu closes when clicking elsewhere
+            cmd = Native.TrackPopupMenuEx(m, Native.TPM_RETURNCMD | Native.TPM_RIGHTBUTTON, pt.X, pt.Y, Hwnd, 0);
+        }
+        finally
+        {
+            Native.DestroyMenu(m);
+            _trayMenuOpen = false;
+        }
+        if (_restarting) return;
         switch (cmd)
         {
             case 1: _mgr.CreateFence(); break;

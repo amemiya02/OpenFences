@@ -105,6 +105,56 @@ internal static class Updater
     }
 
     /// <summary>
+    /// Replaces <paramref name="currentExe"/> with <paramref name="stagedExe"/> by renaming the
+    /// running image aside first. If a leftover <c>.old</c> file is locked (e.g. antivirus or a
+    /// previous process still exiting), picks <c>.old.2</c>, <c>.old.3</c>, … instead of failing.
+    /// Rolls back cleanly if copying the new binary fails.
+    /// </summary>
+    public static bool SwapExecutable(string currentExe, string stagedExe, out string backupPath)
+    {
+        backupPath = "";
+        string? movedTo = null;
+        for (int i = 1; i <= 10; i++)
+        {
+            string candidate = i == 1 ? currentExe + ".old" : $"{currentExe}.old.{i}";
+            if (File.Exists(candidate))
+            {
+                try { File.Delete(candidate); }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { continue; }
+            }
+            try
+            {
+                File.Move(currentExe, candidate);
+                movedTo = candidate;
+                break;
+            }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
+            {
+                Log.Error($"Install folder not writable (cannot rename {currentExe} to {candidate}); cannot self-update", ex);
+                return false;
+            }
+        }
+        if (movedTo is null)
+        {
+            Log.Error("Could not find an available backup name for self-update.");
+            return false;
+        }
+        try
+        {
+            File.Copy(stagedExe, currentExe, overwrite: true);
+            backupPath = movedTo;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Copying the new version failed; rolling back", ex);
+            try { File.Move(movedTo, currentExe, overwrite: true); }
+            catch (Exception rbEx) { Log.Error($"Rollback of {movedTo} -> {currentExe} failed", rbEx); }
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Replaces the running exe (Windows allows renaming a running image) and starts the new one,
     /// which waits for this process to exit before it takes over. Returns false if the install
     /// folder isn't writable — the caller then falls back to opening the release page.
@@ -112,41 +162,79 @@ internal static class Updater
     public static bool SwapAndRelaunch(string stagedExe)
     {
         string current = Environment.ProcessPath ?? throw new InvalidOperationException("Unknown process path.");
-        string old = current + ".old";
+        if (!SwapExecutable(current, stagedExe, out string backup)) return false;
         try
         {
-            if (File.Exists(old)) File.Delete(old);
-            File.Move(current, old);
+            Process.Start(new ProcessStartInfo(current, $"--after-update {Environment.ProcessId}") { UseShellExecute = false });
+            return true;
         }
-        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
-        {
-            Log.Error("Install folder not writable; cannot self-update", ex);
-            return false;
-        }
-        try { File.Copy(stagedExe, current); }
         catch (Exception ex)
         {
-            Log.Error("Copying the new version failed; rolling back", ex);
-            File.Move(old, current);
+            Log.Error("Starting the updated executable failed; rolling back", ex);
+            try
+            {
+                if (File.Exists(current)) File.Delete(current);
+                File.Move(backup, current);
+            }
+            catch (Exception rbEx) { Log.Error($"Rollback after launch failure failed ({backup} -> {current})", rbEx); }
             return false;
         }
-        Process.Start(new ProcessStartInfo(current, $"--after-update {Environment.ProcessId}") { UseShellExecute = false });
-        return true;
     }
 
-    /// <summary>Runs in the *new* process: wait for the old one to finish restoring the desktop, then clean up.</summary>
+    /// <summary>Best-effort removal of leftover <c>OpenFences.exe.old*</c> backup images.</summary>
+    public static void CleanupBackups(string? exePath = null)
+    {
+        string? exe = exePath ?? Environment.ProcessPath;
+        if (string.IsNullOrEmpty(exe)) return;
+        string? dir = Path.GetDirectoryName(exe);
+        string name = Path.GetFileName(exe);
+        if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(name)) return;
+        try
+        {
+            foreach (var f in Directory.EnumerateFiles(dir, name + ".old*"))
+            {
+                if (string.Equals(f, exe, StringComparison.OrdinalIgnoreCase)) continue;
+                try { File.Delete(f); }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
+    }
+
+    /// <summary>
+    /// Runs at startup: when started by the updater, waits for the old process to finish restoring
+    /// the desktop and cleans up old backup images; on normal starts, cleans up any leftover backups.
+    /// </summary>
     public static void CompleteUpdate(string[] args)
     {
         int i = Array.IndexOf(args, "--after-update");
-        if (i < 0 || i + 1 >= args.Length || !int.TryParse(args[i + 1], out int pid)) return;
-        try { using var p = Process.GetProcessById(pid); p.WaitForExit(30_000); }
-        catch (ArgumentException) { /* already gone */ }
-        string? exe = Environment.ProcessPath;
-        if (exe is null) return;
-        for (int attempt = 0; attempt < 10 && File.Exists(exe + ".old"); attempt++)
+        if (i < 0 || i + 1 >= args.Length || !int.TryParse(args[i + 1], out int pid))
         {
-            try { File.Delete(exe + ".old"); }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { Thread.Sleep(300); }
+            CleanupBackups();
+            return;
+        }
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            if (!p.WaitForExit(30_000))
+                Log.Error($"Previous OpenFences process (PID {pid}) did not exit within 30 s during update.");
+        }
+        catch (ArgumentException) { /* already gone */ }
+
+        string? exe = Environment.ProcessPath;
+        if (exe is not null)
+        {
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                CleanupBackups(exe);
+                string? dir = Path.GetDirectoryName(exe);
+                string name = Path.GetFileName(exe);
+                bool anyLeft = false;
+                try { anyLeft = !string.IsNullOrEmpty(dir) && Directory.EnumerateFiles(dir, name + ".old*").Any(); }
+                catch (Exception ex) when (ex is UnauthorizedAccessException or IOException) { }
+                if (!anyLeft) break;
+                Thread.Sleep(300);
+            }
         }
         Log.Info($"Updated to {Current}.");
     }
