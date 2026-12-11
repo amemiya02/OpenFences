@@ -344,7 +344,7 @@ internal sealed unsafe class AppHost : Win32Window
             case 1: _mgr.CreateFence(); break;
             case 2: _mgr.SetFencesVisible(!_mgr.FencesVisible); break;
             case 3: _mgr.Document.HoverPeek = !_mgr.Document.HoverPeek; _mgr.ScheduleSave(); break;
-            case 4: _mgr.RequestRefresh(); break;
+            case 4: _mgr.RefreshAllIcons(); break;
             case 5:
                 Directory.CreateDirectory(Path.GetDirectoryName(LayoutStore.DefaultPath)!);
                 Process.Start(new ProcessStartInfo { FileName = Path.GetDirectoryName(LayoutStore.DefaultPath)!, UseShellExecute = true });

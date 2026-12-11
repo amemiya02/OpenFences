@@ -215,8 +215,8 @@ internal unsafe partial interface IShellLinkW
     void _SetHotkey();
     void _GetShowCmd();
     void _SetShowCmd();
-    void _GetIconLocation();
-    void _SetIconLocation();
+    [PreserveSig] int GetIconLocation(char* pszIconPath, int cch, out int piIcon);
+    [PreserveSig] int SetIconLocation(char* pszIconPath, int iIcon);
     void _SetRelativePath();
     void _Resolve();
     [PreserveSig] int SetPath(char* pszFile);

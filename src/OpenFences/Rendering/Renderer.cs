@@ -20,11 +20,20 @@ public enum TextKind { Label, Title, Glyph }
 /// </summary>
 public sealed class Renderer : IDisposable
 {
+    private sealed class IconKeyComparer : IEqualityComparer<(string Key, int Size)>
+    {
+        public static readonly IconKeyComparer Instance = new();
+        public bool Equals((string Key, int Size) x, (string Key, int Size) y) =>
+            x.Size == y.Size && string.Equals(x.Key, y.Key, StringComparison.OrdinalIgnoreCase);
+        public int GetHashCode((string Key, int Size) obj) =>
+            HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Key), obj.Size);
+    }
+
     private readonly ID2D1Factory _d2d = D2D1.D2D1CreateFactory<ID2D1Factory>(D2DFactoryType.SingleThreaded);
     private readonly IDWriteFactory _dwrite = DWrite.DWriteCreateFactory<IDWriteFactory>(DWFactoryType.Shared);
     private readonly Dictionary<(TextKind, int), IDWriteTextFormat> _formats = [];
-    private readonly Dictionary<(string, int), IconPixels> _iconPixels = [];
-    private readonly Dictionary<(string, int), ID2D1Bitmap> _icons = [];
+    private readonly Dictionary<(string, int), IconPixels> _iconPixels = new(IconKeyComparer.Instance);
+    private readonly Dictionary<(string, int), ID2D1Bitmap> _icons = new(IconKeyComparer.Instance);
     private readonly string _textFamily, _glyphFamily;
 
     private ID2D1DCRenderTarget? _rt;
@@ -155,11 +164,19 @@ public sealed class Renderer : IDisposable
 
     public void ForgetIcon(string key)
     {
-        foreach (var k in _iconPixels.Keys.Where(k => k.Item1 == key).ToList())
+        foreach (var k in _iconPixels.Keys.Where(k => string.Equals(k.Item1, key, StringComparison.OrdinalIgnoreCase)).ToList())
         {
             _iconPixels.Remove(k);
             if (_icons.Remove(k, out var b)) b.Dispose();
         }
+    }
+
+    /// <summary>Drops all cached icon pixels and bitmaps so every visible icon is re-extracted fresh.</summary>
+    public void ForgetAllIcons()
+    {
+        foreach (var b in _icons.Values) b.Dispose();
+        _icons.Clear();
+        _iconPixels.Clear();
     }
 
     public unsafe ID2D1Bitmap? Icon(string key, int size)

@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.8] - 2026-12-11
+
+### Fixed
+- **Fenced shortcuts now update their icon when an app changes its icon.**
+  - Dragging a shortcut out to the desktop and back into a fence no longer reuses a stale cached
+    icon under the old storage path (`ReturnToDesktop`, `StoreFencedDesktopItems`, and `AdoptCore`
+    all invalidate both the desktop and storage icon cache entries).
+  - System icon broadcasts (`SHCNE_ASSOCCHANGED` and global `SHCNE_UPDATEIMAGE`) now clear cached
+    icons for stored fence items as well as desktop items.
+  - Both live refresh checks and the on-disk startup icon cache (`iconcache.bin`) now track
+    changes to a shortcut's target executable and custom icon file (`IShellLinkW.GetIconLocation`
+    / `.url` `IconFile=`), not only the `.lnk` file itself.
+  - Manual refresh (tray *Refresh desktop icons* or `F5` in a fence) now re-extracts all icons,
+    and `Renderer` / `IconCache` icon keys are matched case-insensitively.
+
 ## [0.1.7] - 2026-12-10
 
 ### Fixed
@@ -251,6 +266,7 @@ First public preview.
 - After Explorer restarts, fences reattach automatically, but this path has had less real-world
   testing than the others.
 
+[0.1.8]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.8
 [0.1.7]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.7
 [0.1.6]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.6
 [0.1.5]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.5

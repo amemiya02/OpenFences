@@ -395,14 +395,22 @@ internal sealed unsafe class FenceManager : IDisposable
             case ChangeWatcher.SHCNE_CREATE or ChangeWatcher.SHCNE_MKDIR when c.Name1 is not null:
                 _lastShellEvent[c.Name1] = ++_shellEventSeq;
                 break;
-            case ChangeWatcher.SHCNE_UPDATEITEM or ChangeWatcher.SHCNE_UPDATEIMAGE when c.Name1 is not null:
-                Renderer.ForgetIcon(c.Name1);
-                _iconPending.RemoveWhere(k => k.Item1.Equals(c.Name1, StringComparison.OrdinalIgnoreCase));
+            case ChangeWatcher.SHCNE_UPDATEITEM when c.Name1 is not null:
+                ForgetItemIcon(c.Name1);
                 _lastShellEvent[c.Name1] = ++_shellEventSeq;
                 break;
+            case ChangeWatcher.SHCNE_UPDATEIMAGE:
+                // SHCNE_UPDATEIMAGE passes a system image-list index (Name1 is null); when an item
+                // name is present forget that item, otherwise re-extract all fenced icons.
+                if (c.Name1 is not null)
+                {
+                    ForgetItemIcon(c.Name1);
+                    _lastShellEvent[c.Name1] = ++_shellEventSeq;
+                }
+                else ForgetAllIcons();
+                break;
             case ChangeWatcher.SHCNE_ASSOCCHANGED:
-                foreach (var n in _index.Keys) Renderer.ForgetIcon(n);
-                _iconPending.Clear();
+                ForgetAllIcons();
                 break;
         }
         // Deleted items are intentionally *not* dropped from their fence: many apps save via
@@ -474,7 +482,8 @@ internal sealed unsafe class FenceManager : IDisposable
                         _parkedAt.Remove(n);
                         _index.Remove(n);
                         _moveFailLogged.Remove(n);
-                        Renderer.ForgetIcon(n);
+                        ForgetItemIcon(n);
+                        ForgetItemIcon(stored);
                         moved = true;
                     }
                     else if (_moveFailLogged.Add(n))
@@ -729,22 +738,59 @@ internal sealed unsafe class FenceManager : IDisposable
             foreach (var p in m.Items)
             {
                 if (!DesktopStorage.Exists(p)) continue;
-                long ticks = SafeLastWriteUtc(p).Ticks;
-                if (_fencedWriteTicks.TryGetValue(p, out long prev) && prev != ticks)
+                long stamp = FencedIconStamp(p);
+                if (_fencedWriteTicks.TryGetValue(p, out long prev) && prev != stamp)
                 {
                     ForgetItemIcon(p);
                     forgot = true;
                 }
-                _fencedWriteTicks[p] = ticks;
+                _fencedWriteTicks[p] = stamp;
             }
         }
         if (forgot) InvalidateAll();
+    }
+
+    /// <summary>
+    /// Tracks changes to the item itself AND, for shortcuts (.lnk/.url), to the shortcut's target
+    /// executable and custom icon file (so updating an app's .exe in place refreshes its icon even
+    /// when the .lnk file itself was not rewritten).
+    /// </summary>
+    private long FencedIconStamp(string path)
+    {
+        DateTime writeUtc = SafeLastWriteUtc(path);
+        long stamp = writeUtc.Ticks;
+        if (DesktopStorage.IsShortcut(path) && CachedShortcutTarget(path, writeUtc, out _) is { } target)
+        {
+            if (target.IconPath.Length > 0)
+                stamp ^= IconCache.RawFileStamp(target.IconPath) << 13;
+            if (target.TargetPath.Length > 0)
+                stamp ^= IconCache.RawFileStamp(target.TargetPath) * 31L;
+        }
+        return stamp;
     }
 
     private void ForgetItemIcon(string path)
     {
         Renderer.ForgetIcon(path);
         _iconPending.RemoveWhere(k => k.Item1.Equals(path, StringComparison.OrdinalIgnoreCase));
+        _fencedWriteTicks.Remove(path);
+        _shortcutTargetCache.Remove(path);
+    }
+
+    private void ForgetAllIcons()
+    {
+        Renderer.ForgetAllIcons();
+        _iconPending.Clear();
+        _fencedWriteTicks.Clear();
+        _shortcutTargetCache.Clear();
+        InvalidateAll();
+    }
+
+    /// <summary>Explicit user refresh (F5 / tray "Refresh desktop icons"): re-reads desktop and re-extracts icons.</summary>
+    public void RefreshAllIcons()
+    {
+        ForgetAllIcons();
+        RequestRefresh();
     }
 
     private static DateTime SafeLastWriteUtc(string path)
@@ -889,10 +935,10 @@ internal sealed unsafe class FenceManager : IDisposable
                 if (_storage is not null && _storage.IsStored(n))
                 {
                     if (!DesktopStorage.Exists(n)) continue; // deleted meanwhile: nothing to bring back
-                    if (_storage.MoveOut(n) is { } d) back.Add(d);
+                    if (_storage.MoveOut(n) is { } d) { ForgetItemIcon(n); back.Add(d); }
                     else stuck.Add(n);
                 }
-                else if (_index.ContainsKey(n)) back.Add(n); // parked desktop icon
+                else if (_index.ContainsKey(n)) { ForgetItemIcon(n); back.Add(n); } // parked desktop icon
             }
         }
         RescanStorage();
@@ -1348,13 +1394,16 @@ internal sealed unsafe class FenceManager : IDisposable
 
         foreach (var name in names)
         {
+            bool wasFenced = false;
             foreach (var m in Document.Fences)
             {
                 int i = m.Items.FindIndex(n => n.Equals(name, StringComparison.OrdinalIgnoreCase));
                 if (i < 0) continue;
+                wasFenced = true;
                 m.Items.RemoveAt(i);
                 if (m == target && i < modelIndex) modelIndex--;
             }
+            if (!wasFenced) ForgetItemIcon(name);
         }
         target.Items.InsertRange(Math.Clamp(modelIndex, 0, target.Items.Count), names);
         MembershipChanged();

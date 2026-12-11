@@ -629,4 +629,66 @@ public sealed class BugFixTests : IDisposable
         OpenFences.App.Updater.CleanupBackups(current);
         Assert.False(File.Exists(locked));
     }
+
+    // ---- Bug 6: Stale cached icon when shortcut target exe or icon file changes -----------
+
+    [Fact]
+    public void IconCache_InvalidatesShortcutWhenTargetExeChangesWithoutTouchingLnk()
+    {
+        string exe = Path.Combine(_root, "hayaki.exe");
+        File.WriteAllText(exe, "old-exe");
+        string lnk = Path.Combine(_store, "Hayaki.lnk");
+        ShellOps.CreateShortcutForTest(lnk, exe);
+
+        string cachePath = Path.Combine(_root, "iconcache.bin");
+        var px = new IconPixels(2, 2, Enumerable.Repeat((byte)42, 16).ToArray());
+        IconCache.Load(cachePath).Save([(lnk, 48, px)]);
+        Assert.NotNull(IconCache.Load(cachePath).Get(lnk, 48));
+
+        // Simulate Hayaki updating its exe (new embedded icon) without modifying Hayaki.lnk itself.
+        File.WriteAllText(exe, "new-exe-with-updated-icon");
+        File.SetLastWriteTimeUtc(exe, DateTime.UtcNow.AddSeconds(5));
+
+        Assert.Null(IconCache.Load(cachePath).Get(lnk, 48));
+    }
+
+    [Fact]
+    public void IconCache_InvalidatesShortcutWhenCustomIconFileChanges()
+    {
+        string exe = Path.Combine(_root, "app.exe");
+        string ico = Path.Combine(_root, "app.ico");
+        File.WriteAllText(exe, "exe");
+        File.WriteAllText(ico, "old-ico");
+        string lnk = Path.Combine(_store, "App.lnk");
+        ShellOps.CreateShortcutForTest(lnk, exe, "", ico);
+
+        string cachePath = Path.Combine(_root, "iconcache2.bin");
+        var px = new IconPixels(2, 2, Enumerable.Repeat((byte)7, 16).ToArray());
+        IconCache.Load(cachePath).Save([(lnk, 48, px)]);
+        Assert.NotNull(IconCache.Load(cachePath).Get(lnk, 48));
+
+        File.WriteAllText(ico, "new-ico-bytes");
+        File.SetLastWriteTimeUtc(ico, DateTime.UtcNow.AddSeconds(5));
+
+        Assert.Null(IconCache.Load(cachePath).Get(lnk, 48));
+    }
+
+    [Fact]
+    public void Renderer_ForgetIconIsCaseInsensitiveAndForgetAllIconsClearsCache()
+    {
+        using var r = new OpenFences.Rendering.Renderer();
+        var px = new IconPixels(2, 2, Enumerable.Repeat((byte)1, 16).ToArray());
+        string key = Path.Combine(_store, "Hayaki.lnk");
+        r.AddIcon(key, 48, px);
+        Assert.True(r.HasIcon(key.ToLowerInvariant(), 48));
+
+        r.ForgetIcon(key.ToUpperInvariant());
+        Assert.False(r.HasIcon(key, 48));
+
+        r.AddIcon(key, 48, px);
+        r.AddIcon(Path.Combine(_store, "Other.lnk"), 48, px);
+        r.ForgetAllIcons();
+        Assert.False(r.HasIcon(key, 48));
+        Assert.False(r.HasIcon(Path.Combine(_store, "Other.lnk"), 48));
+    }
 }

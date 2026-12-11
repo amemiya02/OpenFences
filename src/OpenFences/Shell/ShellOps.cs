@@ -325,7 +325,17 @@ internal static unsafe class ShellOps
                 argsBuf[0] = '\0';
                 link.GetArguments(argsBuf, 2048);
                 string args = new string(argsBuf).Trim();
-                return new ShortcutTarget(expanded, args);
+
+                char* iconBuf = stackalloc char[1024];
+                iconBuf[0] = '\0';
+                string iconPath = "";
+                if (link.GetIconLocation(iconBuf, 1024, out _) >= 0 && iconBuf[0] != '\0')
+                {
+                    iconPath = Environment.ExpandEnvironmentVariables(new string(iconBuf).Trim());
+                    try { if (Path.IsPathRooted(iconPath)) iconPath = Path.GetFullPath(iconPath); } catch (ArgumentException) { }
+                }
+
+                return new ShortcutTarget(expanded, args, iconPath);
             }
             finally { ComHelper.Dispose(link); }
         }
@@ -339,23 +349,23 @@ internal static unsafe class ShellOps
         locked = false;
         try
         {
+            string url = "", icon = "";
             foreach (var line in File.ReadLines(path))
             {
                 var trimmed = line.Trim();
                 if (trimmed.StartsWith("URL=", StringComparison.OrdinalIgnoreCase))
-                {
-                    string url = trimmed[4..].Trim();
-                    return url.Length > 0 ? new ShortcutTarget(url, "") : null;
-                }
+                    url = trimmed[4..].Trim();
+                else if (trimmed.StartsWith("IconFile=", StringComparison.OrdinalIgnoreCase))
+                    icon = trimmed[9..].Trim();
             }
-            return null;
+            return url.Length > 0 ? new ShortcutTarget(url, "", icon) : null;
         }
         catch (IOException) { locked = true; return null; }
         catch (UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>Creates a real Windows .lnk file (used by tests).</summary>
-    internal static void CreateShortcutForTest(string lnkPath, string targetPath, string arguments = "")
+    internal static void CreateShortcutForTest(string lnkPath, string targetPath, string arguments = "", string iconPath = "")
     {
         var link = ComHelper.Create<IShellLinkW>(ShellGuids.CLSID_ShellLink, Native.CLSCTX_INPROC_SERVER);
         try
@@ -363,6 +373,8 @@ internal static unsafe class ShellOps
             fixed (char* pt = targetPath) Native.ThrowIfFailed(link.SetPath(pt));
             if (arguments.Length > 0)
                 fixed (char* pa = arguments) Native.ThrowIfFailed(link.SetArguments(pa));
+            if (iconPath.Length > 0)
+                fixed (char* pi = iconPath) Native.ThrowIfFailed(link.SetIconLocation(pi, 0));
             var pf = (IPersistFile)link;
             fixed (char* pp = lnkPath) Native.ThrowIfFailed(pf.Save(pp, 1));
         }

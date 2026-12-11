@@ -27,26 +27,57 @@ internal sealed class IconCache
         _entries = entries;
     }
 
-    /// <summary>Changes whenever the file is replaced or rewritten; 0 for virtual items (This PC, …).</summary>
+    /// <summary>
+    /// Changes whenever the file is replaced or rewritten — and for shortcuts (.lnk/.url), also
+    /// whenever the shortcut's target executable or custom icon file changes (e.g. an app updates
+    /// its exe in place without rewriting the .lnk). Returns 0 for virtual items (This PC, …).
+    /// </summary>
     public static long StampOf(string name)
+    {
+        long stamp = RawFileStamp(name);
+        if (stamp == 0) return 0;
+        if (Desktop.DesktopStorage.IsShortcut(name) && ShellOps.ReadShortcutTarget(name) is { } target)
+        {
+            if (target.IconPath.Length > 0)
+                stamp ^= HashMix(RawFileStamp(target.IconPath));
+            if (target.TargetPath.Length > 0)
+                stamp ^= HashMix(RawFileStamp(target.TargetPath) * 31L);
+            stamp |= 1;
+        }
+        return stamp;
+    }
+
+    internal static long RawFileStamp(string path)
     {
         try
         {
-            var fi = new FileInfo(name);
-            if (fi.Exists) return fi.LastWriteTimeUtc.Ticks ^ (fi.Length << 1) | 1;
-            var di = new DirectoryInfo(name);
+            if (string.IsNullOrEmpty(path) || !Path.IsPathRooted(path)) return 0;
+            var fi = new FileInfo(path);
+            if (fi.Exists) return (fi.LastWriteTimeUtc.Ticks ^ (fi.Length << 1)) | 1;
+            var di = new DirectoryInfo(path);
             if (di.Exists) return di.LastWriteTimeUtc.Ticks | 1;
         }
         catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or NotSupportedException) { }
         return 0;
     }
 
+    private static long HashMix(long x) => (x << 13) ^ (long)((ulong)x >> 7);
+
     public IconPixels? Get(string name, int size) =>
         _entries.TryGetValue((name, size), out var e) && e.Stamp == StampOf(name) ? e.Px : null;
 
+    private sealed class KeyComparer : IEqualityComparer<(string Name, int Size)>
+    {
+        public static readonly KeyComparer Instance = new();
+        public bool Equals((string Name, int Size) x, (string Name, int Size) y) =>
+            x.Size == y.Size && string.Equals(x.Name, y.Name, StringComparison.OrdinalIgnoreCase);
+        public int GetHashCode((string Name, int Size) obj) =>
+            HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Name), obj.Size);
+    }
+
     public static IconCache Load(string path)
     {
-        var entries = new Dictionary<(string, int), (long, IconPixels)>();
+        var entries = new Dictionary<(string, int), (long, IconPixels)>(KeyComparer.Instance);
         try
         {
             if (File.Exists(path))

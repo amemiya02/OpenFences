@@ -680,7 +680,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
                 if (_selected.Count > 0) ShellOps.InvokeVerb(SelectedItems().Select(i => i.Pidl).ToList(), "delete", Hwnd, shift);
                 break;
             case Native.VK_F2: BeginRenameItem(); break;
-            case Native.VK_F5: _mgr.RequestRefresh(); break;
+            case Native.VK_F5: _mgr.RefreshAllIcons(); break;
             case Native.VK_ESCAPE: _selected.Clear(); Render(); break;
             case Native.VK_A when ctrl:
                 foreach (var i in Items) _selected.Add(i.ParsingName);
