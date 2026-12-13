@@ -1,6 +1,6 @@
 namespace OpenFences.Core;
 
-public readonly record struct ShortcutTarget(string TargetPath, string Arguments, string IconPath = "");
+public readonly record struct ShortcutTarget(string TargetPath, string Arguments, string IconPath = "", int IconIndex = 0);
 
 public readonly record struct FencedShortcutEntry(
     int FenceIndex,

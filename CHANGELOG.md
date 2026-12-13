@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.9] - 2026-12-13
+
+### Fixed
+- **Fenced shortcut icons now update immediately after an app overwrites its `.exe` or `.ico` while OpenFences is running.**
+  - Windows' `IShellItemImageFactory` caches extracted icons inside `shell32.dll`'s per-process image list for the lifetime of the process, so updating an app in place kept returning the old icon even for newly created shortcuts or after manual refresh.
+  - `IconLoader` now extracts icons directly from disk via `PrivateExtractIconsW` (with full alpha premultiplication and legacy `hbmMask` support) for `.lnk` / `.url` shortcuts targeting `.exe` or custom icon files (preserving both positive icon indices and negative resource IDs) as well as direct `.exe` / `.ico` files, falling back to `IShellItemImageFactory` for thumbnails, folders, documents, and virtual shell items.
+
 ## [0.1.8] - 2026-12-11
 
 ### Fixed
@@ -266,6 +273,7 @@ First public preview.
 - After Explorer restarts, fences reattach automatically, but this path has had less real-world
   testing than the others.
 
+[0.1.9]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.9
 [0.1.8]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.8
 [0.1.7]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.7
 [0.1.6]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.6

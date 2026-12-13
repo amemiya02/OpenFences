@@ -316,10 +316,9 @@ internal static unsafe class ShellOps
                 if (link.GetPath(targetBuf, 1024, null, 4) < 0 || targetBuf[0] == '\0')
                     link.GetPath(targetBuf, 1024, null, 0);
                 string raw = new string(targetBuf).Trim();
-                if (raw.Length == 0) return null;
-
-                string expanded = Environment.ExpandEnvironmentVariables(raw);
-                try { if (Path.IsPathRooted(expanded)) expanded = Path.GetFullPath(expanded); } catch (ArgumentException) { }
+                string expanded = raw.Length > 0 ? Environment.ExpandEnvironmentVariables(raw) : "";
+                if (expanded.Length > 0)
+                    try { if (Path.IsPathRooted(expanded)) expanded = Path.GetFullPath(expanded); } catch (ArgumentException) { }
 
                 char* argsBuf = stackalloc char[2048];
                 argsBuf[0] = '\0';
@@ -329,13 +328,19 @@ internal static unsafe class ShellOps
                 char* iconBuf = stackalloc char[1024];
                 iconBuf[0] = '\0';
                 string iconPath = "";
-                if (link.GetIconLocation(iconBuf, 1024, out _) >= 0 && iconBuf[0] != '\0')
+                int iconIndex = 0;
+                if (link.GetIconLocation(iconBuf, 1024, out int idx) >= 0)
                 {
-                    iconPath = Environment.ExpandEnvironmentVariables(new string(iconBuf).Trim());
-                    try { if (Path.IsPathRooted(iconPath)) iconPath = Path.GetFullPath(iconPath); } catch (ArgumentException) { }
+                    iconIndex = idx;
+                    if (iconBuf[0] != '\0')
+                    {
+                        iconPath = Environment.ExpandEnvironmentVariables(new string(iconBuf).Trim());
+                        try { if (Path.IsPathRooted(iconPath)) iconPath = Path.GetFullPath(iconPath); } catch (ArgumentException) { }
+                    }
                 }
 
-                return new ShortcutTarget(expanded, args, iconPath);
+                if (expanded.Length == 0 && iconPath.Length == 0) return null;
+                return new ShortcutTarget(expanded, args, iconPath, iconIndex);
             }
             finally { ComHelper.Dispose(link); }
         }
@@ -350,22 +355,28 @@ internal static unsafe class ShellOps
         try
         {
             string url = "", icon = "";
+            int iconIndex = 0;
             foreach (var line in File.ReadLines(path))
             {
                 var trimmed = line.Trim();
                 if (trimmed.StartsWith("URL=", StringComparison.OrdinalIgnoreCase))
                     url = trimmed[4..].Trim();
                 else if (trimmed.StartsWith("IconFile=", StringComparison.OrdinalIgnoreCase))
-                    icon = trimmed[9..].Trim();
+                {
+                    icon = Environment.ExpandEnvironmentVariables(trimmed[9..].Trim().Trim('"'));
+                    try { if (Path.IsPathRooted(icon)) icon = Path.GetFullPath(icon); } catch (ArgumentException) { }
+                }
+                else if (trimmed.StartsWith("IconIndex=", StringComparison.OrdinalIgnoreCase))
+                    int.TryParse(trimmed[10..].Trim(), out iconIndex);
             }
-            return url.Length > 0 ? new ShortcutTarget(url, "", icon) : null;
+            return url.Length > 0 || icon.Length > 0 ? new ShortcutTarget(url, "", icon, iconIndex) : null;
         }
         catch (IOException) { locked = true; return null; }
         catch (UnauthorizedAccessException) { return null; }
     }
 
     /// <summary>Creates a real Windows .lnk file (used by tests).</summary>
-    internal static void CreateShortcutForTest(string lnkPath, string targetPath, string arguments = "", string iconPath = "")
+    internal static void CreateShortcutForTest(string lnkPath, string targetPath, string arguments = "", string iconPath = "", int iconIndex = 0)
     {
         var link = ComHelper.Create<IShellLinkW>(ShellGuids.CLSID_ShellLink, Native.CLSCTX_INPROC_SERVER);
         try
@@ -374,7 +385,7 @@ internal static unsafe class ShellOps
             if (arguments.Length > 0)
                 fixed (char* pa = arguments) Native.ThrowIfFailed(link.SetArguments(pa));
             if (iconPath.Length > 0)
-                fixed (char* pi = iconPath) Native.ThrowIfFailed(link.SetIconLocation(pi, 0));
+                fixed (char* pi = iconPath) Native.ThrowIfFailed(link.SetIconLocation(pi, iconIndex));
             var pf = (IPersistFile)link;
             fixed (char* pp = lnkPath) Native.ThrowIfFailed(pf.Save(pp, 1));
         }

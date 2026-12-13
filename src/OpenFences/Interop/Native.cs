@@ -338,6 +338,9 @@ public static unsafe partial class Native
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetForegroundWindow(nint hwnd);
     [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)] public static partial uint RegisterWindowMessageW(string name);
     [LibraryImport("user32.dll")] public static partial nint CreateIconIndirect(ICONINFO* info);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool GetIconInfo(nint icon, out ICONINFO info);
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    public static partial uint PrivateExtractIconsW(string file, int index, int cx, int cy, out nint icon, out uint iconId, uint count, uint flags);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool DestroyIcon(nint icon);
     [LibraryImport("user32.dll")] public static partial short GetKeyState(int vk);
     [LibraryImport("user32.dll")] public static partial short GetAsyncKeyState(int vk);
@@ -390,6 +393,7 @@ public static unsafe partial class Native
     [LibraryImport("gdi32.dll")] public static partial nint SelectObject(nint hdc, nint obj);
     [LibraryImport("gdi32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool DeleteObject(nint obj);
     [LibraryImport("gdi32.dll")] public static partial nint CreateDIBSection(nint hdc, BITMAPINFOHEADER* bmi, uint usage, out nint bits, nint section, uint offset);
+    [LibraryImport("gdi32.dll")] public static partial int GetDIBits(nint hdc, nint hbm, uint start, uint lines, void* bits, BITMAPINFOHEADER* bmi, uint usage);
     [LibraryImport("gdi32.dll")] public static partial int GetObjectW(nint obj, int size, void* buf);
     [LibraryImport("gdi32.dll")] public static partial nint CreateBitmap(int w, int h, uint planes, uint bpp, void* bits);
     [LibraryImport("gdi32.dll", StringMarshalling = StringMarshalling.Utf16)]

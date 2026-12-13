@@ -691,4 +691,169 @@ public sealed class BugFixTests : IDisposable
         Assert.False(r.HasIcon(key, 48));
         Assert.False(r.HasIcon(Path.Combine(_store, "Other.lnk"), 48));
     }
+
+    // ---- Bug 7: Windows in-process shell icon cache returning stale bitmap after exe update ----
+
+    private static void RunOnSta(Action action)
+    {
+        Exception? failure = null;
+        var t = new Thread(() =>
+        {
+            try { action(); }
+            catch (Exception ex) { failure = ex; }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join();
+        if (failure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
+    [Fact]
+    public void IconLoader_ShortcutIconReflectsUpdatedExeInSameProcess()
+    {
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string exeA = Path.Combine(winDir, "System32", "cmd.exe");
+        string exeB = Path.Combine(winDir, "regedit.exe");
+        Assert.True(File.Exists(exeA) && File.Exists(exeB));
+
+        string appExe = Path.Combine(_root, "TestApp.exe");
+        File.Copy(exeA, appExe, overwrite: true);
+
+        string lnk1 = Path.Combine(_store, "TestApp.lnk");
+        string lnk2 = Path.Combine(_desk, "TestApp.lnk");
+        ShellOps.CreateShortcutForTest(lnk1, appExe);
+        ShellOps.CreateShortcutForTest(lnk2, appExe);
+
+        RunOnSta(() =>
+        {
+            var before = IconLoader.Load(Pidl.FromPath(lnk1)!, 48);
+            Assert.NotNull(before);
+            Assert.Equal(48, before!.Width);
+            Assert.Equal(48, before.Height);
+
+            // Simulate the app updating its executable in place while OpenFences stays running.
+            File.Copy(exeB, appExe, overwrite: true);
+
+            var afterExisting = IconLoader.Load(Pidl.FromPath(lnk1)!, 48);
+            var afterNewLnk = IconLoader.Load(Pidl.FromPath(lnk2)!, 48);
+            var refB = IconLoader.Load(Pidl.FromPath(exeB)!, 48);
+
+            Assert.NotNull(afterExisting);
+            Assert.NotNull(afterNewLnk);
+            Assert.NotNull(refB);
+            Assert.False(before.Bgra.AsSpan().SequenceEqual(afterExisting!.Bgra),
+                "Expected updated exe icon, but got stale cached bitmap for existing shortcut.");
+            Assert.False(before.Bgra.AsSpan().SequenceEqual(afterNewLnk!.Bgra),
+                "Expected updated exe icon, but got stale cached bitmap for newly fenced shortcut.");
+            Assert.True(refB!.Bgra.AsSpan().SequenceEqual(afterExisting.Bgra));
+            Assert.True(refB.Bgra.AsSpan().SequenceEqual(afterNewLnk.Bgra));
+        });
+    }
+
+    [Fact]
+    public void IconLoader_DirectExeCustomIconLocationAndUrlReflectInPlaceUpdate()
+    {
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string exeA = Path.Combine(winDir, "System32", "cmd.exe");
+        string exeB = Path.Combine(winDir, "regedit.exe");
+
+        string directExe = Path.Combine(_store, "Direct.exe");
+        string customIconSrc = Path.Combine(_root, "custom_icon.exe");
+        string dummyTarget = Path.Combine(_root, "launcher.exe");
+        File.Copy(exeA, directExe, overwrite: true);
+        File.Copy(exeA, customIconSrc, overwrite: true);
+        File.Copy(exeA, dummyTarget, overwrite: true);
+
+        string customLnk = Path.Combine(_store, "CustomIcon.lnk");
+        ShellOps.CreateShortcutForTest(customLnk, dummyTarget, "", customIconSrc);
+
+        string url = Path.Combine(_store, "Game.url");
+        File.WriteAllText(url, $"[InternetShortcut]\r\nURL=https://example.com/\r\nIconFile={customIconSrc}\r\nIconIndex=0\r\n");
+
+        string plainTxt = Path.Combine(_store, "notes.txt");
+        File.WriteAllText(plainTxt, "hello");
+
+        RunOnSta(() =>
+        {
+            var directBefore = IconLoader.Load(Pidl.FromPath(directExe)!, 48);
+            var customBefore = IconLoader.Load(Pidl.FromPath(customLnk)!, 48);
+            var urlBefore = IconLoader.Load(Pidl.FromPath(url)!, 48);
+            Assert.NotNull(directBefore);
+            Assert.NotNull(customBefore);
+            Assert.NotNull(urlBefore);
+
+            File.Copy(exeB, directExe, overwrite: true);
+            File.Copy(exeB, customIconSrc, overwrite: true);
+
+            var directAfter = IconLoader.Load(Pidl.FromPath(directExe)!, 48);
+            var customAfter = IconLoader.Load(Pidl.FromPath(customLnk)!, 48);
+            var urlAfter = IconLoader.Load(Pidl.FromPath(url)!, 48);
+            var txtIcon = IconLoader.Load(Pidl.FromPath(plainTxt)!, 48);
+
+            Assert.NotNull(directAfter);
+            Assert.NotNull(customAfter);
+            Assert.NotNull(urlAfter);
+            Assert.NotNull(txtIcon); // non-exe/ico/shortcut still falls back to IShellItemImageFactory
+
+            Assert.False(directBefore!.Bgra.AsSpan().SequenceEqual(directAfter!.Bgra));
+            Assert.False(customBefore!.Bgra.AsSpan().SequenceEqual(customAfter!.Bgra));
+            Assert.False(urlBefore!.Bgra.AsSpan().SequenceEqual(urlAfter!.Bgra));
+        });
+    }
+
+    [Fact]
+    public void IconLoader_RespectsShortcutIconIndexAndOutputsValidPremultipliedBgra()
+    {
+        string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        string shell32 = Path.Combine(winDir, "System32", "shell32.dll");
+        string cmd = Path.Combine(winDir, "System32", "cmd.exe");
+        Assert.True(File.Exists(shell32) && File.Exists(cmd));
+
+        string lnkIdx0 = Path.Combine(_store, "ShellIdx0.lnk");
+        string lnkResId = Path.Combine(_store, "ShellRes154.lnk");
+        ShellOps.CreateShortcutForTest(lnkIdx0, cmd, "", shell32, iconIndex: 0);
+        ShellOps.CreateShortcutForTest(lnkResId, cmd, "", shell32, iconIndex: -154);
+
+        var t0 = ShellOps.ReadShortcutTarget(lnkIdx0);
+        var t154 = ShellOps.ReadShortcutTarget(lnkResId);
+        Assert.NotNull(t0);
+        Assert.NotNull(t154);
+        Assert.Equal(0, t0!.Value.IconIndex);
+        Assert.Equal(-154, t154!.Value.IconIndex);
+
+        string url = Path.Combine(_store, "ShellUrl.url");
+        File.WriteAllText(url, $"[InternetShortcut]\r\nURL=https://example.com/\r\nIconFile={shell32}\r\nIconIndex=-154\r\n");
+        var tUrl = ShellOps.ReadShortcutTarget(url);
+        Assert.NotNull(tUrl);
+        Assert.Equal(-154, tUrl!.Value.IconIndex);
+
+        RunOnSta(() =>
+        {
+            var px0 = IconLoader.Load(Pidl.FromPath(lnkIdx0)!, 48);
+            var px154 = IconLoader.Load(Pidl.FromPath(lnkResId)!, 48);
+            var pxUrl = IconLoader.Load(Pidl.FromPath(url)!, 48);
+            Assert.NotNull(px0);
+            Assert.NotNull(px154);
+            Assert.NotNull(pxUrl);
+
+            Assert.False(px0!.Bgra.AsSpan().SequenceEqual(px154!.Bgra));
+            Assert.True(px154.Bgra.AsSpan().SequenceEqual(pxUrl!.Bgra));
+
+            // Every extracted icon must be valid premultiplied BGRA (no channel exceeds alpha).
+            foreach (var px in new[] { px0, px154, pxUrl })
+            {
+                bool anyOpaque = false, anyTransparent = false;
+                for (int i = 0; i < px.Bgra.Length; i += 4)
+                {
+                    byte b = px.Bgra[i], g = px.Bgra[i + 1], r = px.Bgra[i + 2], a = px.Bgra[i + 3];
+                    Assert.True(b <= a && g <= a && r <= a, $"Non-premultiplied pixel ({b},{g},{r},{a})");
+                    if (a == 255) anyOpaque = true;
+                    if (a == 0) anyTransparent = true;
+                }
+                Assert.True(anyOpaque);
+                Assert.True(anyTransparent);
+            }
+        });
+    }
 }
