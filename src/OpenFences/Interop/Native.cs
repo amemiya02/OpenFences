@@ -288,6 +288,17 @@ public static unsafe partial class Native
             Thread.Sleep(10);
         }
     }
+
+    [LibraryImport("user32.dll")] private static partial uint MsgWaitForMultipleObjectsEx(uint count, nint* handles, uint ms, uint wakeMask, uint flags);
+
+    /// <summary>Waits for the event, a message for this thread or the timeout (-1 = none), then dispatches what has arrived.</summary>
+    public static void WaitAndPump(AutoResetEvent wake, int milliseconds)
+    {
+        nint h = wake.SafeWaitHandle.DangerousGetHandle();
+        MsgWaitForMultipleObjectsEx(1, &h, (uint)milliseconds, 0x04FF /*QS_ALLINPUT*/, 0x4 /*MWMO_INPUTAVAILABLE*/);
+        MSG m;
+        while (PeekMessageW(&m, 0, 0, 0, 1 /*PM_REMOVE*/)) { TranslateMessage(&m); DispatchMessageW(&m); }
+    }
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool PostMessageW(nint hwnd, uint msg, nint w, nint l);
     [LibraryImport("user32.dll")] public static partial nint SendMessageW(nint hwnd, uint msg, nint w, nint l);
     [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool SetWindowPos(nint hwnd, nint after, int x, int y, int cx, int cy, uint flags);
@@ -359,7 +370,7 @@ public static unsafe partial class Native
     public const int IDCANCEL = 2, IDYES = 6, IDNO = 7;
     public const uint NIF_INFO = 0x10, NIIF_INFO = 0x1, NIIF_RESPECT_QUIET_TIME = 0x80, NIN_BALLOONUSERCLICK = WM_USER + 5;
 
-    public const uint LVM_GETNEXTITEM = 0x100C;
+    public const uint LVM_GETNEXTITEM = 0x100C, LVM_GETEDITCONTROL = 0x1018;
     public const nint LVNI_DROPHILITED = 0x0008;
     public const uint SMTO_ABORTIFHUNG = 0x0002;
     public const int DRAGDROP_S_DROP = 0x00040100, DRAGDROP_S_CANCEL = 0x00040101, DRAGDROP_S_USEDEFAULTCURSORS = 0x00040102;
@@ -424,6 +435,8 @@ public static unsafe partial class Native
     [LibraryImport("shell32.dll")] public static partial int SHGetNameFromIDList(nint pidl, uint sigdn, out nint name);
     [LibraryImport("shell32.dll", StringMarshalling = StringMarshalling.Utf16)]
     public static partial int SHParseDisplayName(string name, nint pbc, out nint pidl, uint sfgaoIn, out uint sfgaoOut);
+    [LibraryImport("shlwapi.dll")] public static unsafe partial nint SHCreateMemStream(byte* pInit, uint cbInit);
+    [LibraryImport("shell32.dll")] public static partial int SHBindToObject(nint folder, nint pidl, nint pbc, in Guid riid, out nint ppv);
     [LibraryImport("shell32.dll")] public static partial int SHBindToParent(nint pidl, in Guid riid, out nint ppv, out nint pidlLast);
     [LibraryImport("shell32.dll")] public static partial uint ILGetSize(nint pidl);
     [LibraryImport("shell32.dll")] public static partial void ILFree(nint pidl);
@@ -456,6 +469,62 @@ public static unsafe partial class Native
     [LibraryImport("kernel32.dll", EntryPoint = "MoveFileExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool MoveFileEx(string from, string to, uint flags);
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool CreateHardLinkW(string link, string existing, nint security);
+
+    public const nint INVALID_HANDLE = -1;
+    [LibraryImport("kernel32.dll", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint CreateFileW(string name, uint access, uint share, nint security, uint disposition, uint flags, nint template);
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static partial bool CloseHandle(nint h);
+    [LibraryImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetFileInformationByHandle(nint h, BY_HANDLE_FILE_INFORMATION* info);
+    [LibraryImport("kernel32.dll")] private static partial uint GetFinalPathNameByHandleW(nint h, char* path, uint cch, uint flags);
+
+    /// <summary>
+    /// Opens a file or folder without any data access, sharing everything: it neither disturbs other
+    /// programs nor makes a cloud-only file download. Returns <see cref="INVALID_HANDLE"/> on failure.
+    /// </summary>
+    public static nint OpenForMetadata(string path) =>
+        CreateFileW(Extended(path), 0x80 /*FILE_READ_ATTRIBUTES*/, 7 /*read|write|delete*/, 0, 3 /*OPEN_EXISTING*/, 0x02000000 /*FILE_FLAG_BACKUP_SEMANTICS: folders*/, 0);
+
+    /// <summary>False while another program has the file open. A file that is gone isn't in use.</summary>
+    public static bool CanOpenExclusively(string file)
+    {
+        // OPEN_REPARSE_POINT: looks at a link or cloud placeholder itself, without downloading anything.
+        nint h = CreateFileW(Extended(file), 0x80000000 /*GENERIC_READ*/, 0, 0, 3 /*OPEN_EXISTING*/, 0x00200000 /*FILE_FLAG_OPEN_REPARSE_POINT*/, 0);
+        if (h == INVALID_HANDLE) return Marshal.GetLastPInvokeError() is 2 or 3; // file / path not found
+        CloseHandle(h);
+        return true;
+    }
+
+    /// <summary>Paths beyond MAX_PATH need the \\?\ prefix unless the user enabled long paths.</summary>
+    private static string Extended(string path) =>
+        path.Length < 240 || path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path
+        : path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
+
+    /// <summary>The path of an existing file or folder with links resolved ("C:\…", "\\server\share\…"), or null.</summary>
+    public static string? FinalPath(string path)
+    {
+        nint h = OpenForMetadata(path);
+        if (h == INVALID_HANDLE) return null;
+        try
+        {
+            var buf = new char[1024];
+            for (int attempt = 0; attempt < 2; attempt++)
+                fixed (char* p = buf)
+                {
+                    uint n = GetFinalPathNameByHandleW(h, p, (uint)buf.Length, 0);
+                    if (n == 0) return null;
+                    if (n >= buf.Length) { buf = new char[n + 1]; continue; }
+                    string s = new(p, 0, (int)n);
+                    return s.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase) ? @"\\" + s[8..]
+                        : s.StartsWith(@"\\?\", StringComparison.Ordinal) ? s[4..] : s;
+                }
+            return null;
+        }
+        finally { CloseHandle(h); }
+    }
 
     // ---- helpers -----------------------------------------------------------------------
     public static int LoWord(nint v) => (short)((long)v & 0xFFFF);
@@ -499,6 +568,17 @@ public static unsafe partial class Native
         GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
         GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN),
         GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN));
+}
+
+[StructLayout(LayoutKind.Sequential)]
+public struct BY_HANDLE_FILE_INFORMATION
+{
+    public uint dwFileAttributes;
+    public uint ftCreationLow, ftCreationHigh, ftAccessLow, ftAccessHigh, ftWriteLow, ftWriteHigh;
+    public uint dwVolumeSerialNumber;
+    public uint nFileSizeHigh, nFileSizeLow;
+    public uint nNumberOfLinks;
+    public uint nFileIndexHigh, nFileIndexLow;
 }
 
 // Natural alignment: correct for the x64 / ARM64 builds OpenFences ships (x86 Windows packs this struct to 1 byte).

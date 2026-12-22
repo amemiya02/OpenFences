@@ -18,6 +18,8 @@ namespace OpenFences.App;
 ///
 /// The state is never trusted to keep files safe: whenever fenced files stay in storage at sign-out,
 /// a RunOnce safety net moves them back if OpenFences isn't running 2 minutes after the next sign-in.
+///
+/// In <see cref="AppPaths.Sandbox"/> mode nothing here reads or writes the registry or the task.
 /// </summary>
 internal static class AutoStart
 {
@@ -72,6 +74,7 @@ internal static class AutoStart
     /// <summary>Reads the current state; never throws. Returns null if it couldn't be read.</summary>
     private static State? Refresh()
     {
+        if (AppPaths.Sandbox) return null;
         int v = Volatile.Read(ref s_version);
         var s = TryRead();
         lock (s_lock) if (v == s_version && s is not null) s_state = s;
@@ -81,6 +84,7 @@ internal static class AutoStart
     /// <summary>Turns Start with Windows on/off. Runs schtasks: call it off the UI thread.</summary>
     public static void Set(bool enabled)
     {
+        if (AppPaths.Sandbox) return;
         lock (s_lock)
         {
             s_version++;
@@ -111,6 +115,8 @@ internal static class AutoStart
     /// <summary>Start-up (background thread): move a Run entry from an older version to the sign-in task.</summary>
     public static void MigrateAndCache()
     {
+        if (AppPaths.Sandbox) return;
+        StartupPrefetch.WaitUntilShown(); // starting schtasks.exe would compete with the fences for the disk
         int v = Volatile.Read(ref s_version);
         var s = TryRead();
         if (s is not null && s.Run && s.RunApproved && v == Volatile.Read(ref s_version))
@@ -135,6 +141,7 @@ internal static class AutoStart
     /// </summary>
     public static void ScheduleStorageRestore(string why)
     {
+        if (AppPaths.Sandbox) return;
         try
         {
             using var k = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\RunOnce");

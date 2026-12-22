@@ -9,13 +9,14 @@ namespace OpenFences.App;
 /// </summary>
 public sealed unsafe class InlineEditor : Win32Window
 {
-    private const uint EN_KILLFOCUS = 0x0200, EM_SETSEL = 0x00B1, WM_SETFONT = 0x0030;
+    private const uint EN_KILLFOCUS = 0x0200, EM_SETSEL = 0x00B1, EM_SETCUEBANNER = 0x1501, WM_SETFONT = 0x0030;
     private nint _edit, _font;
     private Action<string?>? _done;
 
     public static InlineEditor? Active { get; private set; }
 
-    public static void Begin(nint parent, POINT parentPos, int w, int h, float fontPx, string text, Action<string?> done)
+    /// <param name="cue">Example shown while the field is empty; such a field isn't a file name, so all of it is selected.</param>
+    public static void Begin(nint parent, POINT parentPos, int w, int h, float fontPx, string text, Action<string?> done, string? cue = null)
     {
         Active?.Finish(commit: true);
         var ed = new InlineEditor();
@@ -29,7 +30,8 @@ public sealed unsafe class InlineEditor : Win32Window
         Native.SetWindowPos(ed.Hwnd, Native.HWND_TOP, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE);
         Native.SetFocus(ed._edit);
         // Select the name without the extension, like Explorer.
-        int dot = text.LastIndexOf('.');
+        int dot = cue is null ? text.LastIndexOf('.') : -1;
+        if (cue is not null) fixed (char* c = cue) Native.SendMessageW(ed._edit, EM_SETCUEBANNER, 1 /*even while focused*/, (nint)c);
         Native.SendMessageW(ed._edit, EM_SETSEL, 0, dot > 0 ? dot : -1);
         Active = ed;
     }

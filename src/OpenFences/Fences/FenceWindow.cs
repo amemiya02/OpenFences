@@ -49,7 +49,13 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
     private int _dropIndex = -1;
     private DropKind _dropKind;
     private List<string> _dropNames = [];
-    private enum DropKind { None, Internal, Desktop, External }
+    private DesktopDropForwarder? _portalDrop;
+    private enum DropKind { None, Internal, Desktop, External, Portal }
+
+    private readonly TypeAhead _typeAhead = new();
+    private IReadOnlyList<DesktopItem> _shown = []; // what the item indices above refer to
+    private string? _selectWhenShown;
+    private (Theme Base, string? Color, Theme Mixed)? _theme;
 
     public FenceWindow(FenceManager mgr, FenceModel model, RectI body)
     {
@@ -76,6 +82,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
     private float CurrentH => TitleH + (Body.H - TitleH) * (1 - _roll);
 
     private IReadOnlyList<DesktopItem> Items => _mgr.ItemsOf(Model);
+    private FolderPortal? Portal => _mgr.PortalOf(Model);
     private FenceGrid Grid => new(CellW, CellH, Body.W - 2 * Pad, Items.Count);
     private float MaxScroll => MathF.Max(0, Grid.ContentHeight - ViewH);
 
@@ -181,7 +188,8 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         if (Hwnd == 0) return;
         long t0 = System.Diagnostics.Stopwatch.GetTimestamp(), alloc0 = GC.GetAllocatedBytesForCurrentThread();
         var r = _mgr.Renderer;
-        var theme = r.Theme;
+        if (_theme is not { } t || t.Base != r.Theme || t.Color != Model.Tint) _theme = t = (r.Theme, Model.Tint, r.Theme.WithTint(Model.Tint));
+        var theme = t.Mixed;
         int m = Margin;
         int w = Body.W + 2 * m, h = (int)MathF.Ceiling(CurrentH) + 2 * m;
         _surface.EnsureSize(w, h);
@@ -200,8 +208,8 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         // Soft shadow: a few concentric strokes (cheap, no effects pipeline needed).
         for (int i = 1; i <= m; i++)
         {
-            float t = 1 - (i - 1) / (float)m;
-            var c = theme.Shadow.WithAlpha(theme.Shadow.A * t * t * 0.5f * a);
+            float fade = 1 - (i - 1) / (float)m;
+            var c = theme.Shadow.WithAlpha(theme.Shadow.A * fade * fade * 0.5f * a);
             rt.DrawRoundedRectangle(Rounded(Inflate(body, i - 0.5f), rad + i), r.Brush(c), 1f);
         }
 
@@ -236,7 +244,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         if (s_dumpDir is not null) _surface.Dump(Path.Combine(s_dumpDir, $"fence-{Model.Id:N}.bgra"));
     }
 
-    private static readonly string? s_dumpDir = Environment.GetEnvironmentVariable("OPENFENCES_DUMP");
+    private static readonly string? s_dumpDir = AppPaths.NonEmpty("OPENFENCES_DUMP");
 
     /// <summary>
     /// Background opacity from the fence's transparency. Hovering a very transparent fence reveals it
@@ -281,7 +289,13 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         bool showButtons = _hoverInside || _focused;
         float btn = 28 * s;
         float right = body.Right - 4 * s - (showButtons ? 2 * btn : 0);
-        var titleRect = new Rect(body.Left + 12 * s, body.Top, MathF.Max(0, right - body.Left - 12 * s), TitleH);
+        float left = body.Left + 12 * s;
+        if (Model.IsPortal)
+        {
+            DrawTextStyled(rt, r, "\uE8B7" /*folder*/, r.Format(TextKind.Glyph, 12 * s), new Rect(left - 1 * s, body.Top, 15 * s, TitleH), TextColor(theme));
+            left += 20 * s;
+        }
+        var titleRect = new Rect(left, body.Top, MathF.Max(0, right - left), TitleH);
         DrawTextStyled(rt, r, Model.Title, r.Format(TextKind.Title, 13 * s), titleRect, TextColor(theme));
 
         if (showButtons)
@@ -314,18 +328,20 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         rt.PushAxisAlignedClip(clip, AntialiasMode.PerPrimitive);
 
         var items = Items;
+        var portal = Portal;
         var grid = Grid;
         float ox = body.Left + Pad, oy = body.Top + ContentTop + Pad * 0.5f - _scroll;
         int icon = IconPx, drawn = 0;
 
-        if (items.Count == 0)
+        if (items.Count == 0 && (Model.IsPortal || Model.Items.Count == 0 || _mgr.ItemsKnown))
         {
             float th = 18 * s, ty = clip.Top + MathF.Max(8 * s, (clip.Bottom - clip.Top - th) / 2);
-            DrawTextStyled(rt, r, _dropIndex >= 0 ? "Drop to add" : "Drag desktop icons here",
+            DrawTextStyled(rt, r, _dropIndex >= 0 ? L.T("Drop to add") : Model.IsPortal ? EmptyPortalText(portal) : L.T("Drag desktop icons here"),
                 r.Format(TextKind.Label, 12 * s), new Rect(clip.Left, ty, clip.Right - clip.Left, th),
                 DesktopStyleText ? new Color4(1, 1, 1, 0.85f) : theme.TextSecondary);
         }
 
+        portal?.IconUse.NextFrame();
         for (int i = 0; i < items.Count; i++)
         {
             var cell = grid.Cell(i);
@@ -343,7 +359,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
                     rt.DrawRoundedRectangle(hl, r.Brush(theme.Accent.WithAlpha(0.8f)), 1f);
             }
 
-            var bmp = _mgr.Icon(item, icon);
+            var bmp = _mgr.Icon(item, icon, portal);
             float ix = cx + (cell.W - icon) / 2f, iy = cy + 6 * s;
             if (bmp is not null)
             {
@@ -360,7 +376,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
 
         LastDrawnItems = drawn;
 
-        if (_dropIndex >= 0 && items.Count > 0)
+        if (_dropIndex >= 0 && items.Count > 0 && !Model.IsPortal) // a portal is always sorted: no insertion point
         {
             var c = grid.Cell(Math.Min(_dropIndex, items.Count - 1));
             float x = ox + (_dropIndex >= items.Count ? c.Right : c.X), y = oy + c.Y;
@@ -384,6 +400,14 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
             rt.FillRoundedRectangle(ref sb, r.Brush(theme.TextSecondary.WithAlpha(0.45f)));
         }
     }
+
+    private static string EmptyPortalText(FolderPortal? portal) => portal?.State switch
+    {
+        PortalState.Ready => L.T("This folder is empty"),
+        PortalState.Unavailable => L.T("Folder not available"),
+        PortalState.NotAllowed => L.T("This folder can't be shown"),
+        _ => L.T("Loading…"),
+    };
 
     private static RawRectF Inflate(RawRectF r, float d) => new(r.Left - d, r.Top - d, r.Right + d, r.Bottom + d);
     private static RoundedRectangle Rounded(RawRectF r, float rad) =>
@@ -474,7 +498,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
             case Native.WM_TIMER:
                 Native.KillTimer(Hwnd, (nuint)w);
                 if ((nuint)w == TimerPeekOpen && _hoverInside) Peek(true);
-                else if ((nuint)w == TimerPeekClose && !_hoverInside && _dropIndex < 0) Peek(false);
+                else if ((nuint)w == TimerPeekClose && !_hoverInside && _dropKind == DropKind.None) Peek(false);
                 return 0;
             case Native.WM_CAPTURECHANGED:
                 if (_drag is DragMode.Moving or DragMode.Resizing) EndDrag();
@@ -484,6 +508,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
             case Native.WM_KILLFOCUS: _focused = false; Render(); return 0;
             case Native.WM_GETDLGCODE: return 0x0004 | 0x0001; // DLGC_WANTALLKEYS | DLGC_WANTARROWS
             case Native.WM_KEYDOWN: OnKeyDown((int)w); return 0;
+            case Native.WM_CHAR: OnChar((char)w); return 0;
             case Native.WM_INITMENUPOPUP:
             case Native.WM_DRAWITEM:
             case Native.WM_MEASUREITEM:
@@ -600,7 +625,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
 
         if (zone == Zone.RollButton) ToggleRollUp();
         else if (zone == Zone.MenuButton) ShowFenceMenu();
-        else if (was == DragMode.PendingItem && item == _pressedItem && !Native.KeyDown(Native.VK_CONTROL) && !Native.KeyDown(Native.VK_SHIFT))
+        else if (was == DragMode.PendingItem && item >= 0 && item == _pressedItem && !Native.KeyDown(Native.VK_CONTROL) && !Native.KeyDown(Native.VK_SHIFT))
         {
             _selected.Clear();
             _selected.Add(Items[item].ParsingName);
@@ -638,6 +663,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
     {
         var items = Items;
         string name = items[item].ParsingName;
+        _selectWhenShown = null;
         if (shift && _anchorItem >= 0)
         {
             if (!ctrl) _selected.Clear();
@@ -657,7 +683,11 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         _focusItem = item;
     }
 
-    private List<DesktopItem> SelectedItems() => Items.Where(i => _selected.Contains(i.ParsingName)).ToList();
+    /// <summary>A portal on a server that doesn't answer: any shell call about its items would freeze all fences.</summary>
+    private bool Unreachable => Model.IsPortal && Portal is not { IsReachable: true };
+
+    /// <summary>What a command applies to; nothing while <see cref="Unreachable"/>.</summary>
+    private List<DesktopItem> SelectedItems() => Unreachable ? [] : Items.Where(i => _selected.Contains(i.ParsingName)).ToList();
 
     private void OnKeyDown(int vk)
     {
@@ -677,7 +707,9 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
             case Native.VK_END: if (Items.Count > 0) { SelectByClick(Items.Count - 1, false, shift); EnsureVisible(Items.Count - 1); Render(); } break;
             case Native.VK_RETURN: OpenSelection(); break;
             case Native.VK_DELETE:
-                if (_selected.Count > 0) ShellOps.InvokeVerb(SelectedItems().Select(i => i.Pidl).ToList(), "delete", Hwnd, shift);
+                if (_selected.Count == 0) break;
+                ShellOps.InvokeVerb(SelectedItems().Select(i => i.Pidl).ToList(), "delete", Hwnd, shift);
+                Portal?.Poke();
                 break;
             case Native.VK_F2: BeginRenameItem(); break;
             case Native.VK_F5: _mgr.RefreshAllIcons(); break;
@@ -696,6 +728,18 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
                 }
                 break;
         }
+    }
+
+    /// <summary>Typing selects the next item whose name starts with what was typed, like in Explorer.</summary>
+    private void OnChar(char c)
+    {
+        if (Native.KeyDown(Native.VK_CONTROL) || Native.KeyDown(Native.VK_MENU)) return;
+        int to = _typeAhead.Next(c, Environment.TickCount64, Items.Select(i => i.DisplayName).ToList(), _focusItem);
+        if (to < 0) return;
+        _selected.Clear();
+        SelectByClick(to, ctrl: false, shift: false);
+        EnsureVisible(to);
+        Render();
     }
 
     private void InvokeOnSelection(string verb)
@@ -732,9 +776,26 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
     /// <summary>Called by the manager when item membership changed.</summary>
     public void OnItemsChanged()
     {
-        var names = new HashSet<string>(Items.Select(i => i.ParsingName), StringComparer.OrdinalIgnoreCase);
-        _selected.IntersectWith(names);
-        if (_focusItem >= Items.Count) _focusItem = Items.Count - 1;
+        var items = Items;
+        _selected.IntersectWith(items.Select(i => i.ParsingName).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        if (!ReferenceEquals(items, _shown))
+        {
+            int IndexOf(string name)
+            {
+                for (int i = 0; i < items.Count; i++)
+                    if (items[i].ParsingName.Equals(name, StringComparison.OrdinalIgnoreCase)) return i;
+                return -1;
+            }
+            // A portal re-sorts itself at any time: keep pointing at the same items, or F2 would rename another file.
+            int Follow(int old) => old >= 0 && old < _shown.Count ? IndexOf(_shown[old].ParsingName) : -1;
+            int focus = Follow(_focusItem);
+            _focusItem = focus >= 0 ? focus : Math.Min(_focusItem, items.Count - 1);
+            _anchorItem = Follow(_anchorItem);
+            _pressedItem = Follow(_pressedItem);
+            if (_hoverItem >= items.Count) _hoverItem = -1;
+            _shown = items;
+            if (_selectWhenShown is { } name && IndexOf(name) is >= 0 and var at) SelectByClick(at, ctrl: false, shift: false);
+        }
         ClampScroll();
         Render();
     }
@@ -747,9 +808,10 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         if (sel.Count == 0) return;
         _hoverInside = true;
         var cmd = ShellMenuHost.Show(Hwnd, sel.Select(i => i.Pidl).ToList(), screen,
-            extra: [(9001, "Remove from fence")], out string? verb);
+            extra: Model.IsPortal ? [] : [(9001, L.T("Remove from fence"))], out string? verb);
         if (cmd == 9001) _mgr.ReleaseToDesktop(sel.Select(i => i.ParsingName).ToList(), null, this);
         else if (verb == "rename") BeginRenameItem();
+        else if (cmd != 0) Portal?.Poke();
     }
 
     private void ShowFenceMenu(POINT? at = null)
@@ -760,31 +822,62 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         nint m = Native.CreatePopupMenu();
         nint sizes = Native.CreatePopupMenu();
         int cur = Model.IconSize;
-        Native.AppendMenuW(sizes, cur == 0 ? Native.MF_CHECKED : 0, 120, "Match desktop");
-        Native.AppendMenuW(sizes, cur == 32 ? Native.MF_CHECKED : 0, 121, "Small");
-        Native.AppendMenuW(sizes, cur == 48 ? Native.MF_CHECKED : 0, 122, "Medium");
-        Native.AppendMenuW(sizes, cur == 64 ? Native.MF_CHECKED : 0, 123, "Large");
-        Native.AppendMenuW(sizes, cur == 96 ? Native.MF_CHECKED : 0, 124, "Extra large");
+        Native.AppendMenuW(sizes, cur == 0 ? Native.MF_CHECKED : 0, 120, L.T("Match desktop"));
+        Native.AppendMenuW(sizes, cur == 32 ? Native.MF_CHECKED : 0, 121, L.T("Small"));
+        Native.AppendMenuW(sizes, cur == 48 ? Native.MF_CHECKED : 0, 122, L.T("Medium"));
+        Native.AppendMenuW(sizes, cur == 64 ? Native.MF_CHECKED : 0, 123, L.T("Large"));
+        Native.AppendMenuW(sizes, cur == 96 ? Native.MF_CHECKED : 0, 124, L.T("Extra large"));
 
         nint transp = Native.CreatePopupMenu();
         int[] levels = [0, 20, 40, 60, 80, 100];
         int nearest = levels.MinBy(v => Math.Abs(v - Model.Transparency));
         for (int i = 0; i < levels.Length; i++)
             Native.AppendMenuW(transp, levels[i] == nearest ? Native.MF_CHECKED : 0, (nuint)(130 + i),
-                levels[i] switch { 0 => "Solid", 100 => "Fully transparent", _ => $"{levels[i]} %" });
+                levels[i] switch { 0 => L.T("Solid"), 100 => L.T("Fully transparent"), _ => $"{levels[i]} %" });
         Native.AppendMenuW(transp, Native.MF_SEPARATOR, 0, null);
-        Native.AppendMenuW(transp, 0, 139, "Apply to all fences");
-        Native.AppendMenuW(transp, Native.MF_GRAYED, 0, $"Ctrl + mouse wheel to fine-tune ({Model.Transparency} %)");
+        Native.AppendMenuW(transp, 0, 139, L.T("Apply to all fences"));
+        Native.AppendMenuW(transp, Native.MF_GRAYED, 0, L.T("Ctrl + mouse wheel to fine-tune ({0} %)", Model.Transparency));
 
-        Native.AppendMenuW(m, 0, 101, "Rename fence");
-        Native.AppendMenuW(m, 0, 102, IsRolledUp ? "Expand" : "Roll up");
-        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)transp, "Transparency");
-        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)sizes, "Icon size");
-        Native.AppendMenuW(m, 0, 103, "Sort by name");
+        nint colors = Native.CreatePopupMenu();
+        string?[] palette = [null, .. Theme.FenceColors];
+        string[] colorNames =
+        [
+            L.T("Default"), L.T("Blue"), L.T("Teal"), L.T("Green"), L.T("Yellow"),
+            L.T("Orange"), L.T("Red"), L.T("Pink"), L.T("Purple"),
+        ];
+        for (int i = 0; i < palette.Length; i++)
+            Native.AppendMenuW(colors, string.Equals(palette[i], Model.Tint, StringComparison.OrdinalIgnoreCase) ? Native.MF_CHECKED : 0,
+                (nuint)(150 + i), colorNames[i]);
+
+        // A normal fence is sorted once; a portal stays sorted.
+        nint sort = Native.CreatePopupMenu();
+        uint Sorted(SortMode mode) => Model.IsPortal && Model.Sort == mode ? Native.MF_CHECKED : 0;
+        Native.AppendMenuW(sort, Sorted(SortMode.Name), 140, L.T("Name"));
+        Native.AppendMenuW(sort, Sorted(SortMode.Type), 141, L.T("Type"));
+        Native.AppendMenuW(sort, Sorted(SortMode.Modified), 142, L.T("Date modified"));
+
+        var portal = Portal;
+        if (Model.IsPortal)
+        {
+            Native.AppendMenuW(m, Unreachable ? Native.MF_GRAYED : 0, 107, L.T("Open folder"));
+            Native.AppendMenuW(m, 0, 108, L.T("Change folder…"));
+            if (portal?.TotalCount > FolderPortal.MaxItems)
+                Native.AppendMenuW(m, Native.MF_GRAYED, 0, L.T("Showing the first {0} of {1} items", portal.Items.Count, portal.TotalCount));
+            Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
+        }
+        Native.AppendMenuW(m, 0, 101, L.T("Rename fence"));
+        Native.AppendMenuW(m, 0, 102, IsRolledUp ? L.T("Expand") : L.T("Roll up"));
+        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)transp, L.T("Transparency"));
+        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)colors, L.T("Color"));
+        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)sizes, L.T("Icon size"));
+        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)sort, L.T("Sort by"));
+        if (!Model.IsPortal)
+            Native.AppendMenuW(m, Native.MF_POPUP | (Model.Rule.IsActive ? Native.MF_CHECKED : 0), (nuint)CollectMenu(), L.T("Collect new desktop items"));
         Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-        Native.AppendMenuW(m, 0, 104, "New fence");
+        Native.AppendMenuW(m, 0, 104, L.T("New fence"));
+        Native.AppendMenuW(m, 0, 106, L.T("New folder portal…"));
         Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-        Native.AppendMenuW(m, 0, 105, "Remove fence (icons return to the desktop)");
+        Native.AppendMenuW(m, 0, 105, Model.IsPortal ? L.T("Remove fence (the folder and its files stay as they are)") : L.T("Remove fence (icons return to the desktop)"));
 
         int cmd = Native.TrackPopupMenuEx(m, Native.TPM_RETURNCMD | Native.TPM_RIGHTBUTTON, pt.X, pt.Y, Hwnd, 0);
         Native.DestroyMenu(m);
@@ -792,9 +885,23 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         {
             case 101: BeginRenameFence(); break;
             case 102: ToggleRollUp(); break;
-            case 103: _mgr.SortByName(this); break;
             case 104: _mgr.CreateFenceNear(this); break;
             case 105: _mgr.RemoveFence(this); break;
+            case 106: _mgr.CreatePortalInteractive(this); break;
+            case 107 when portal?.FolderPidl is { } folder: ShellOps.Open(folder, Hwnd); break;
+            case 108: _mgr.ChangePortalFolder(this); break;
+            case >= 140 and <= 142: _mgr.SortBy(this, (SortMode)(cmd - 140)); break;
+            case >= 150 and <= 158:
+                Model.Tint = palette[cmd - 150];
+                _mgr.ScheduleSave();
+                Render();
+                break;
+            case >= 160 and <= 167:
+                Model.Collect ^= CollectKinds[cmd - 160];
+                _mgr.ScheduleSave();
+                break;
+            case 170: BeginEditCollectPattern(); break;
+            case 171: _mgr.CollectNow(this); break;
             case >= 130 and <= 135:
                 SetTransparency(levels[cmd - 130]);
                 break;
@@ -810,19 +917,49 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         }
     }
 
-    public void BeginRenameFence()
+    private static readonly ItemKinds[] CollectKinds =
+        [ItemKinds.Apps, ItemKinds.Folders, ItemKinds.Documents, ItemKinds.Pictures, ItemKinds.Videos, ItemKinds.Music, ItemKinds.Archives, ItemKinds.Other];
+
+    private nint CollectMenu()
+    {
+        nint m = Native.CreatePopupMenu();
+        string[] names =
+        [
+            L.T("Apps and shortcuts"), L.T("Folders"), L.T("Documents"), L.T("Pictures"),
+            L.T("Videos"), L.T("Music"), L.T("Archives"), L.T("Other files"),
+        ];
+        for (int i = 0; i < names.Length; i++)
+            Native.AppendMenuW(m, (Model.Collect & CollectKinds[i]) != 0 ? Native.MF_CHECKED : 0, (nuint)(160 + i), names[i]);
+        Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
+        Native.AppendMenuW(m, Model.CollectPattern is null ? 0 : Native.MF_CHECKED, 170,
+            Model.CollectPattern is { } p ? L.T("Name pattern: {0}", p.Replace("&", "&&")) : L.T("Name pattern…"));
+        Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
+        Native.AppendMenuW(m, Model.Rule.IsActive ? 0 : Native.MF_GRAYED, 171, L.T("Collect matching items now"));
+        return m;
+    }
+
+    private void BeginEditCollectPattern() => EditInTitle(Model.CollectPattern ?? "", text =>
+    {
+        if (text is null) return; // Escape
+        Model.CollectPattern = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+        _mgr.ScheduleSave();
+    }, cue: L.T("Names to collect, e.g. *.pdf; invoice"));
+
+    public void BeginRenameFence() => EditInTitle(Model.Title, text =>
+    {
+        if (!string.IsNullOrWhiteSpace(text)) { Model.Title = text.Trim(); _mgr.ScheduleSave(); }
+        Render();
+    });
+
+    private void EditInTitle(string text, Action<string?> done, string? cue = null)
     {
         var pos = _mgr.ToParent(new POINT(Body.X + (int)(8 * S), Body.Y + (int)(4 * S)));
-        InlineEditor.Begin(_mgr.Desktop.DefView != 0 ? _mgr.Desktop.DefView : 0, pos, Body.W - (int)(16 * S), (int)(TitleH - 8 * S), 13 * S, Model.Title, text =>
-        {
-            if (!string.IsNullOrWhiteSpace(text)) { Model.Title = text.Trim(); _mgr.ScheduleSave(); }
-            Render();
-        });
+        InlineEditor.Begin(_mgr.Desktop.DefView, pos, Body.W - (int)(16 * S), (int)(TitleH - 8 * S), 13 * S, text, done, cue);
     }
 
     private void BeginRenameItem()
     {
-        if (_focusItem < 0 || _focusItem >= Items.Count) return;
+        if (_focusItem < 0 || _focusItem >= Items.Count || Unreachable) return;
         var item = Items[_focusItem];
         var c = Grid.Cell(_focusItem);
         int x = Body.X + (int)(Pad + c.X), y = Body.Y + (int)(ContentTop + Pad * 0.5f + c.Y - _scroll + IconPx + 8 * S);
@@ -830,7 +967,10 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         InlineEditor.Begin(_mgr.Desktop.DefView, pos, (int)c.W, (int)(LabelPx * 1.9f), LabelPx, item.DisplayName, text =>
         {
             if (string.IsNullOrWhiteSpace(text) || text == item.DisplayName) return;
-            _mgr.RenameItem(item, text, Hwnd);
+            string? now = _mgr.RenameItem(item, text, Hwnd);
+            if (Portal is not { } portal) return;
+            _selectWhenShown = now;
+            portal.Poke();
         });
     }
 
@@ -842,6 +982,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         if (sel.Count == 0) return;
         nint data = ShellOps.GetDataObject(sel.Select(i => i.Pidl).ToList(), Hwnd);
         if (data == 0) return;
+        if (Model.IsPortal) { DragFromPortal(data); return; }
         var names = sel.Select(i => i.ParsingName).ToList();
         var source = new FenceDropSource(effect => _mgr.IsCursorOverBareDesktop(data, effect));
         nint src = source.AsPointer();
@@ -869,6 +1010,23 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         }
     }
 
+    /// <summary>
+    /// A plain shell drag, as from a folder window: Explorer moves or copies the files wherever they are
+    /// dropped, the desktop included. The returned effect is ignored: this side never deletes anything.
+    /// </summary>
+    private void DragFromPortal(nint data)
+    {
+        // A sandbox must not put files on the real desktop, so there (only) the release is cancelled.
+        nint src = AppPaths.Sandbox ? new FenceDropSource(effect => _mgr.IsCursorOverBareDesktop(data, effect)).AsPointer() : 0;
+        try { Native.SHDoDragDrop(Hwnd, data, src, DropEffect.Copy | DropEffect.Move | DropEffect.Link, out _); }
+        finally
+        {
+            if (src != 0) System.Runtime.InteropServices.Marshal.Release(src);
+            System.Runtime.InteropServices.Marshal.Release(data);
+        }
+        Portal?.Poke();
+    }
+
     private int DropIndexAt(POINT screen)
     {
         float x = screen.X - Body.X - Pad, y = screen.Y - Body.Y - ContentTop - Pad * 0.5f + _scroll;
@@ -878,6 +1036,7 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
     uint IDropHandler.DragEnter(nint dataObject, uint keyState, POINT pt, uint allowed)
     {
         _dropNames = ShellOps.NamesFromDataObject(dataObject);
+        if (Model.IsPortal) return PortalDragEnter(dataObject, keyState, pt, allowed);
         _dropKind = _mgr.InternalDrag is not null ? DropKind.Internal
             : _dropNames.Count > 0 && _dropNames.All(_mgr.IsDesktopItem) ? DropKind.Desktop
             : DropKind.External;
@@ -887,8 +1046,30 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         return _dropKind == DropKind.External ? _mgr.ExternalDragEnter(dataObject, keyState, pt, allowed) : DropEffects.ForAdoption(allowed);
     }
 
+    private uint PortalDragEnter(nint dataObject, uint keyState, POINT pt, uint allowed)
+    {
+        _dropKind = DropKind.Portal;
+        if (Model.RolledUp) Peek(true);
+        if (Portal is not { IsReachable: true } portal) return DropEffect.None; // don't make the shell look for a missing folder
+        _portalDrop = new DesktopDropForwarder(0) { TargetDir = portal.Folder, TargetPidl = portal.FolderPidl };
+        return ShowPortalDrop(keyState, _portalDrop.DragEnter(dataObject, keyState, pt, allowed));
+    }
+
+    private uint ShowPortalDrop(uint keyState, uint effect)
+    {
+        if (IsOwnDrop(keyState)) effect = DropEffect.None;
+        int highlight = effect != DropEffect.None ? 0 : -1;
+        if (highlight != _dropIndex) { _dropIndex = highlight; Render(); }
+        return effect;
+    }
+
+    /// <summary>Items dropped onto the folder they are in already: only Ctrl (make copies) means something.</summary>
+    private bool IsOwnDrop(uint keyState) =>
+        (keyState & Native.MK_CONTROL) == 0 && Portal is { } portal && _dropNames.Count > 0 && _dropNames.All(portal.Contains);
+
     uint IDropHandler.DragOver(uint keyState, POINT pt, uint allowed)
     {
+        if (_dropKind == DropKind.Portal) return ShowPortalDrop(keyState, _portalDrop?.DragOver(keyState, pt, allowed) ?? DropEffect.None);
         int idx = DropIndexAt(pt);
         if (idx != _dropIndex) { _dropIndex = idx; Render(); }
         return _dropKind == DropKind.External ? _mgr.ExternalDragOver(keyState, pt, allowed) : DropEffects.ForAdoption(allowed);
@@ -897,6 +1078,8 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
     void IDropHandler.DragLeave()
     {
         if (_dropKind == DropKind.External) _mgr.ExternalDragLeave();
+        _portalDrop?.DragLeave();
+        _portalDrop = null;
         _dropIndex = -1; _dropKind = DropKind.None;
         if (_peeking) Native.SetTimer(Hwnd, TimerPeekClose, 350, 0);
         Render();
@@ -921,6 +1104,14 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
                 break;
             case DropKind.External:
                 result = _mgr.ExternalDrop(dataObject, keyState, pt, allowed, this, index);
+                break;
+            case DropKind.Portal when _portalDrop is { } target:
+                // The shell does the whole job, also for items from another fence: InternalDropHandled stays
+                // false, so that fence then notices by itself which of its files are gone.
+                _portalDrop = null;
+                if (IsOwnDrop(keyState)) target.DragLeave();
+                else result = target.Drop(dataObject, keyState, pt, allowed);
+                Portal?.Poke();
                 break;
         }
         Render();

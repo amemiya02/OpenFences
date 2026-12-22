@@ -156,7 +156,7 @@ internal static class Diagnostics
     public static int ProbeRefresh(string layoutPath, int count)
     {
         var sb = new StringBuilder();
-        var doc = new Model.LayoutStore(layoutPath).Load();
+        var doc = new Model.LayoutStore(layoutPath).Load(readOnly: true);
         var names = doc.Fences.SelectMany(f => f.Items).ToHashSet(StringComparer.OrdinalIgnoreCase);
         using var bridge = new Desktop.DesktopBridge();
         var h = Desktop.DesktopWindows.Find();

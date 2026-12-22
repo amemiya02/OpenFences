@@ -20,7 +20,7 @@ public enum TextKind { Label, Title, Glyph }
 /// </summary>
 public sealed class Renderer : IDisposable
 {
-    private sealed class IconKeyComparer : IEqualityComparer<(string Key, int Size)>
+    internal sealed class IconKeyComparer : IEqualityComparer<(string Key, int Size)>
     {
         public static readonly IconKeyComparer Instance = new();
         public bool Equals((string Key, int Size) x, (string Key, int Size) y) =>
@@ -162,13 +162,19 @@ public sealed class Renderer : IDisposable
     public List<(string Name, int Size, IconPixels Px)> IconPixels(Func<string, bool> keep) =>
         _iconPixels.Where(kv => keep(kv.Key.Item1)).Select(kv => (kv.Key.Item1, kv.Key.Item2, kv.Value)).ToList();
 
-    public void ForgetIcon(string key)
+    public void ForgetIcon(string key) => ForgetIcons(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>In every size.</summary>
+    public void ForgetIcons(Func<string, bool> keys)
     {
-        foreach (var k in _iconPixels.Keys.Where(k => string.Equals(k.Item1, key, StringComparison.OrdinalIgnoreCase)).ToList())
-        {
-            _iconPixels.Remove(k);
-            if (_icons.Remove(k, out var b)) b.Dispose();
-        }
+        foreach (var k in _iconPixels.Keys.Where(k => keys(k.Item1)).ToList()) RemoveIcon(k.Item1, k.Item2);
+    }
+
+    /// <summary>Frees the pixels and the bitmap.</summary>
+    public void RemoveIcon(string key, int size)
+    {
+        _iconPixels.Remove((key, size));
+        if (_icons.Remove((key, size), out var b)) b.Dispose();
     }
 
     /// <summary>Drops all cached icon pixels and bitmaps so every visible icon is re-extracted fresh.</summary>

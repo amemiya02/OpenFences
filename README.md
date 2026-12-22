@@ -38,13 +38,19 @@ Group your desktop into translucent Fluent fences that roll up, scroll, snap tog
   fences on hover*, on by default), and drag files over it to open it.
 - Fences snap to screen edges and dock to each other. Hold <kbd>Alt</kbd> to place freely.
 - Transparency per fence, from solid to just icons and labels (<kbd>Ctrl</kbd> + mouse wheel).
-- Icon size per fence, sort by name, smooth scrolling for long fences.
+- Icon size and colour per fence, sort by name, type or date modified, smooth scrolling for long
+  fences.
+- English and Simplified Chinese UI. It follows the Windows language; tray → *Language* switches it.
 - Remembers each fence's monitor and edge across docking, resolution and DPI changes.
+
+**Folder portals and auto-collect**
+- A folder portal is a fence that shows any folder, live. The files stay in that folder.
+- A fence can collect new desktop items by kind or by name. It is off until you turn it on.
 
 **Your real files, the real Explorer**
 - The genuine Explorer context menu, drag and drop in and out, rename with <kbd>F2</kbd>,
   <kbd>Del</kbd> to the Recycle Bin, <kbd>Ctrl</kbd>+<kbd>C</kbd>/<kbd>X</kbd>/<kbd>A</kbd>,
-  keyboard navigation, and thumbnails.
+  keyboard navigation, type-to-select, and thumbnails.
 - Fenced files never flash on the desktop, not even after a refresh (<kbd>F5</kbd>) or
   *Auto arrange*: they are kept in a storage folder while OpenFences runs. The few items that
   can't be moved are the exception ([details](#where-are-my-files-while-openfences-runs)).
@@ -54,7 +60,8 @@ Group your desktop into translucent Fluent fences that roll up, scroll, snap tog
 **Light and fast**
 - A single 10 MB native executable. No .NET installation, no admin rights, no injection into
   Explorer.
-- Fences are complete about 0.3 s after start and use practically no CPU while idle.
+- Fences are complete about 0.3 s after a [warm start](#performance) and use practically no CPU while
+  idle.
 - Starts right when you sign in, not at the end of Windows' startup queue.
 - Checks GitHub Releases for updates and verifies every download against its SHA-256 checksum.
 
@@ -78,11 +85,16 @@ Group your desktop into translucent Fluent fences that roll up, scroll, snap tog
 | Create a fence | Tray icon → **New fence**, or ⋯ → **New fence** on any fence |
 | Add items | Drag desktop icons into a fence. Files dragged from folders or apps go straight into the fence |
 | Take items out | Drag them onto the desktop, or right-click → **Remove from fence** |
+| Show a folder | Tray icon or ⋯ → **New folder portal…**. A portal's ⋯ menu has **Open folder** and **Change folder…** |
+| Collect new items | ⋯ → **Collect new desktop items**: tick kinds, or set a **Name pattern…** such as `*.pdf; invoice`. **Collect matching items now** takes the existing ones |
 | Move / resize | Drag the title bar or empty space; drag an edge to resize |
 | Roll up | Double-click the title, or click the chevron. Hover to peek |
 | Rename | ⋯ → **Rename fence**; <kbd>F2</kbd> renames the selected item |
 | Transparency | ⋯ → **Transparency**, or <kbd>Ctrl</kbd> + mouse wheel over a fence |
-| Open / select | Double-click or <kbd>Enter</kbd>; arrow keys, <kbd>Home</kbd>/<kbd>End</kbd>, <kbd>Ctrl</kbd>+<kbd>A</kbd> |
+| Color | ⋯ → **Color** |
+| Sort | ⋯ → **Sort by** → **Name**, **Type** or **Date modified**. A portal stays sorted; other fences are sorted once |
+| Open / select | Double-click or <kbd>Enter</kbd>; arrow keys, <kbd>Home</kbd>/<kbd>End</kbd>, <kbd>Ctrl</kbd>+<kbd>A</kbd>, or type a name |
+| Change language | Tray icon → **Language** |
 | Quit | Tray icon → **Exit (icons stay where the fences were)**. Fenced files return to the desktop |
 
 Settings and layout live in `%LOCALAPPDATA%\OpenFences`. Tray → **Open settings folder** opens it.
@@ -118,6 +130,33 @@ A few items can't be moved and are hidden off-screen instead: shortcuts on the P
 program has open. Only while such an item is fenced are *Auto arrange* and *Align icons to grid*
 switched off; your setting comes back when nothing needs it any more.
 
+### What happens to files shown in a folder portal?
+
+They stay in their folder. OpenFences doesn't move them into its storage folder, and removing the
+portal or exiting changes nothing. They are your real files, though: rename, delete, or drag one
+somewhere else, and the folder changes, as it would in Explorer. A portal shows up to 2,000 items,
+folders first, without hidden or system files.
+
+While a portal is open, you can rename the folders above it in Explorer, but not from a program that
+bypasses the Windows shell, such as `ren` or git. Folders on USB drives are read again every 15 s
+instead of being watched.
+
+### Which items does auto-collect take?
+
+Only items that are new on the desktop, in fences where you turned it on. What was already there,
+and what you take out of a fence, stays put unless you choose **Collect matching items now**.
+
+A name pattern is a list of terms separated by `;` or `,`. A term with `*` or `?` must match the
+whole file name; any other term means "contains". A pattern match beats a kind match.
+
+It waits for a file to be complete: unfinished downloads and files open in another program are left
+alone. Folders with more than 300 entries are never collected, and neither is an item whose name is
+already in a fence. Nothing is collected right after start, while fences are hidden, or while a mouse
+button is down.
+
+If OneDrive syncs your Desktop, a collected item goes into a hidden folder that is synced too, so it
+also disappears from the desktop of your other PCs, as with an item you drag into a fence.
+
 ### How do I uninstall?
 
 Turn off tray → **Start with Windows**, then tray → **Exit (icons stay where the fences were)**,
@@ -143,11 +182,16 @@ Measured on Windows 11 with 33 fenced items (NativeAOT release build):
 
 | | |
 |---|---|
-| Start → fences complete, with icons | 0.27 s |
-| Start → all icons re-extracted | 0.55 s |
+| Warm start → fences complete, with icons | 0.24 s |
+| Warm start → all icons re-extracted | 0.31 s |
 | CPU while idle | 0–16 ms over 30 s |
-| Memory | 21–26 MB private |
+| Memory | 24 MB private; 29 MB with a folder portal of 60 files |
 | Frame render (Direct2D) | 0.8 ms, no garbage collection |
+
+A warm start means that Windows still has the files in memory. The first start after signing in is
+slower, because everything comes from disk while other programs start too: 4 to 12 s with the 0.1
+versions on the same PC. Version 0.2.0 does this work in parallel, but its effect at a real sign-in hasn't been
+measured yet. The `Startup:` line in `openfences.log` shows the times on your PC.
 
 ## Build from source
 
@@ -162,6 +206,19 @@ dotnet publish src/OpenFences -c Release -r win-x64 -o publish   # single native
 If `publish` reports that no platform linker was found, install the *Desktop development with
 C++* workload from Visual Studio Build Tools. The README screenshots are rendered by the app
 itself with a demo layout: `docs/screenshots/make-screenshots.ps1 -Exe publish/OpenFences.exe`.
+
+To try a build without touching your own desktop, use sandbox mode. With **both** variables below
+set, the second folder is treated as the Desktop, and the app leaves the real desktop view, the
+registry, the sign-in task and updates alone. It runs beside your normal instance, and refuses to
+start (exit code 3) if either folder is, contains or lies inside your real Desktop, storage folder
+or settings folder. With only one of the two set it is not a sandbox, so set them together and close
+that PowerShell window when you are done.
+
+```powershell
+$env:OPENFENCES_DATA_DIR    = "$env:TEMP\OpenFences-sandbox\data"
+$env:OPENFENCES_DESKTOP_DIR = "$env:TEMP\OpenFences-sandbox\desktop"
+dotnet run --project src/OpenFences -c Release
+```
 
 How it works (native Win32 + Direct2D, the storage folder, the invariants the code must keep) is
 described in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Release notes are in

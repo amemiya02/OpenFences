@@ -50,6 +50,7 @@ internal static class Updater
 
     public static async Task<ReleaseInfo?> GetLatestAsync(CancellationToken ct = default)
     {
+        if (AppPaths.Sandbox) return null; // a sandbox never updates itself (or the installation it was started from)
         using var http = CreateClient();
         using var req = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{Repo}/releases/latest");
         req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));

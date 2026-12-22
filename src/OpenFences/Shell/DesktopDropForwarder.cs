@@ -13,13 +13,16 @@ internal sealed class DesktopDropForwarder(nint hwnd) : IDisposable
     private IDropTarget? _target;
 
     /// <summary>File-system folder the drop lands in; null = the desktop.</summary>
-    public string? TargetDir { get; set; }
+    public string? TargetDir { get; set; } = App.AppPaths.SandboxDesktop;
+
+    /// <summary>Already resolved <see cref="TargetDir"/>: parsing the path of an unreachable server would block the UI thread.</summary>
+    public Pidl? TargetPidl { get; set; }
 
     private int CreateTarget(out nint p)
     {
         p = 0;
         if (TargetDir is null) return ShellOps.Desktop.CreateViewObject(hwnd, typeof(IDropTarget).GUID, out p);
-        var pidl = Pidl.FromPath(TargetDir);
+        var pidl = TargetPidl ?? Pidl.FromPath(TargetDir);
         if (pidl is null) return unchecked((int)0x80004005);
         nint pf;
         int hr;

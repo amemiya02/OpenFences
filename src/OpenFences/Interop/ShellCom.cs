@@ -199,6 +199,15 @@ internal unsafe partial interface IPersistFile : IPersist
     void _GetCurFile();
 }
 
+[GeneratedComInterface, Guid("00000109-0000-0000-C000-000000000046")]
+internal partial interface IPersistStream : IPersist
+{
+    void _IsDirty();
+    [PreserveSig] int Load(nint pStm);
+    void _Save();
+    void _GetSizeMax();
+}
+
 [GeneratedComInterface, Guid("000214F9-0000-0000-C000-000000000046")]
 internal unsafe partial interface IShellLinkW
 {
@@ -222,8 +231,25 @@ internal unsafe partial interface IShellLinkW
     [PreserveSig] int SetPath(char* pszFile);
 }
 
+[GeneratedComInterface, Guid("D57C7288-D4AD-4768-BE02-9D969532D960")]
+internal unsafe partial interface IFileOpenDialog
+{
+    // IModalWindow
+    [PreserveSig] int Show(nint owner);
+    // IFileDialog
+    void _SetFileTypes(); void _SetFileTypeIndex(); void _GetFileTypeIndex(); void _Advise(); void _Unadvise();
+    [PreserveSig] int SetOptions(uint options);
+    [PreserveSig] int GetOptions(out uint options);
+    void _SetDefaultFolder(); void _SetFolder(); void _GetFolder(); void _GetCurrentSelection();
+    void _SetFileName(); void _GetFileName();
+    [PreserveSig] int SetTitle(char* title);
+    void _SetOkButtonLabel(); void _SetFileNameLabel();
+    [PreserveSig] int GetResult(out nint item);
+}
+
 internal static class ShellGuids
 {
+    public static readonly Guid CLSID_FileOpenDialog = new("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7");
     public static readonly Guid CLSID_ShellWindows = new("9BA05972-F6A8-11CF-A442-00A0C90A8F39");
     public static readonly Guid CLSID_DesktopWallpaper = new("C2CF3110-460E-4FC1-B9D0-8A1C0C9CC4BD");
     public static readonly Guid CLSID_DragDropHelper = new("4657278A-411B-11D2-839A-00C04FD918D0");

@@ -20,16 +20,17 @@ public sealed class IconLoader : IDisposable
 
     private readonly BlockingCollection<(Pidl Pidl, int Size, Action<IconPixels?> Done)> _queue = new(new ConcurrentStack<(Pidl, int, Action<IconPixels?>)>());
     private readonly SynchronizationContext _ui;
+    private volatile bool _disposed;
 
     /// <summary>
     /// Several extraction threads: one slow provider (a shortcut whose target is on a sleeping network
     /// drive, a big video thumbnail) no longer holds up every icon behind it. Normal priority: right
     /// after sign-in, a below-normal thread got almost no CPU while a dozen apps were starting.
     /// </summary>
-    public IconLoader(SynchronizationContext ui)
+    public IconLoader(SynchronizationContext ui, int threads = 0)
     {
         _ui = ui;
-        int threads = Math.Clamp(Environment.ProcessorCount / 4, 2, 4);
+        if (threads == 0) threads = Math.Clamp(Environment.ProcessorCount / 4, 2, 4);
         for (int i = 0; i < threads; i++)
         {
             var t = new Thread(Run) { IsBackground = true, Name = $"OpenFences.Icons{i}" };
@@ -44,6 +45,7 @@ public sealed class IconLoader : IDisposable
     {
         foreach (var (pidl, size, done) in _queue.GetConsumingEnumerable())
         {
+            if (_disposed) continue; // nobody wants the rest of the queue any more
             IconPixels? px = null;
             long t0 = Environment.TickCount64;
             try { px = Load(pidl, size); } catch { /* broken shell extension: fall back to placeholder */ }
@@ -263,5 +265,9 @@ public sealed class IconLoader : IDisposable
         }
     }
 
-    public void Dispose() => _queue.CompleteAdding();
+    public void Dispose()
+    {
+        _disposed = true;
+        _queue.CompleteAdding();
+    }
 }

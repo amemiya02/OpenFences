@@ -38,6 +38,22 @@ public sealed record Theme(
                 Shadow: new Color4(0f, 0f, 0f, 0.16f));
     }
 
+    /// <summary>Colours offered for a fence: blue, teal, green, yellow, orange, red, pink, purple.</summary>
+    public static readonly string[] FenceColors = ["#3B82F6", "#14B8A6", "#22C55E", "#EAB308", "#F97316", "#EF4444", "#EC4899", "#8B5CF6"];
+
+    /// <summary>
+    /// This theme with a fence's own colour ("#RRGGBB") mixed into the background. A coloured tint covers
+    /// more of the wallpaper, so text keeps its contrast whatever is behind the fence.
+    /// </summary>
+    public Theme WithTint(string? color)
+    {
+        if (color is not { Length: 7 } || color[0] != '#'
+            || !uint.TryParse(color.AsSpan(1), System.Globalization.NumberStyles.AllowHexSpecifier, null, out uint rgb)) return this;
+        const float mix = 0.35f;
+        float Mix(float own, uint channel) => own + ((channel & 0xFF) / 255f - own) * mix;
+        return this with { Tint = new Color4(Mix(Tint.R, rgb >> 16), Mix(Tint.G, rgb >> 8), Mix(Tint.B, rgb), 1f), TintOpacity = 0.8f };
+    }
+
     private static int ReadDword(string key, string name, int fallback)
     {
         using var k = Registry.CurrentUser.OpenSubKey(key);

@@ -4,6 +4,83 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-22
+
+### Added
+- **Folder portals: a fence that shows any folder, live.**
+  - Tray or fence menu → *New folder portal…*. The title has a small folder glyph.
+  - The files stay in their folder. OpenFences never moves them into its storage folder, and
+    exiting or removing the fence leaves them as they are.
+  - Files dropped on a portal go into that folder, with Explorer's usual move and copy rules.
+  - Shows up to 2,000 items, folders first. Hidden and system files are left out.
+  - If the folder is missing (drive unplugged, server offline), the fence says so and tries again
+    every 15 s. Folders on removable drives are read again every 15 s instead of being watched.
+  - Its menu has *Open folder* and *Change folder…*. The storage folder can't be shown.
+  - Known limit: while a portal is open, Explorer can rename the folders above it, but programs that
+    don't go through the Windows shell (`ren`, scripts, git) can't.
+- **Fences can collect new desktop items.** Off by default.
+  - Fence menu → *Collect new desktop items*: tick kinds (apps and shortcuts, folders, documents,
+    pictures, videos, music, archives, other files) or set a *Name pattern…*, for example
+    `*.pdf; invoice`.
+  - Only new items are collected. What was already on the desktop, or what you take out of a fence,
+    stays put. *Collect matching items now* does it once for the existing ones.
+  - A name-pattern match beats a kind match.
+  - Unfinished downloads and files still open in another program are left alone. Files must be
+    unchanged for 2 s and folders for 10 s. Folders with more than 300 entries are never collected.
+  - An item whose name is already in a fence stays on the desktop, so saving a collected file to the
+    desktop again doesn't pile up `notes (2).txt`.
+  - Nothing is collected in the first 15 s after start or an Explorer restart, while fences are
+    hidden, while a mouse button is down, or while you are typing a desktop item's name.
+- **Type to select:** type a name in a fence, as in Explorer.
+- **Sort by name, type or date modified.** A portal remembers the order. An ordinary fence is sorted
+  once.
+- **Fence colours:** fence menu → *Color*, 8 colours and the default.
+- **Simplified Chinese UI.** Follows the Windows language; tray → *Language* switches it.
+
+### Changed
+- **Start-up reads from disk in parallel, aimed at slow starts after sign-in.**
+  - Fonts, layout, icon cache, storage, items, shortcut checks and wallpaper load side by side from
+    process start, instead of one after another on the UI thread.
+  - A shortcut to an unreachable server no longer freezes the UI at start.
+  - The `Startup:` log line now shows every step.
+  - Warm start with 33 shortcuts: items appear after 0.24 s instead of 0.36 s. The gain at a real
+    sign-in, where the 0.1 versions took 4 to 12 s, has not been measured yet.
+- **The layout file is better protected.**
+  - `layout.json` is flushed to disk before it replaces the old one.
+  - The version before the last save is kept as `layout.json.bak`. If `layout.json` is damaged or
+    missing, OpenFences uses that copy and keeps the damaged file as `.corrupt`.
+  - If another program keeps the layout locked at start, OpenFences says so instead of failing
+    silently.
+  - Before, a damaged layout started empty, which sent every stored file back to the desktop.
+
+### Fixed
+- **Reading a shortcut no longer blocks other programs from moving or replacing it.**
+- **A shortcut to a network target that is offline is no longer treated as if the target had been
+  deleted.**
+- **The icon cache is no longer overwritten with a partial set of icons.**
+- **Dropped files no longer stay invisible in the storage folder.** OpenFences stopped looking for
+  arriving files 30 s after a drop. Now it keeps looking while files arrive, and a file there that is
+  in no fence is added to one after about 10 s. This also covers a file that a program saves next to a
+  fenced document.
+- **A fenced document stays in its fence when a program keeps a backup by renaming it.**
+- **Renaming an item with <kbd>F2</kbd> no longer sometimes drops it from its fence.** The file was
+  safe, but invisible until OpenFences exited.
+- **An exit that is cut off half-way no longer empties the fences.**
+- **`--restore-storage` gives files their own names back** when the layout still names their place on
+  the desktop. They came back as `name (2)`.
+- **Signing out during start-up no longer leaves files in storage** when *Start with Windows* is off.
+- **An old desktop shortcut is no longer mistaken for an update of a fenced one** when Explorer lists
+  the desktop late after sign-in, or when the fenced shortcut's drive isn't connected.
+- **OpenFences registers for desktop changes again after Explorer restarts.**
+
+### For developers
+- **Sandbox mode.** With both `OPENFENCES_DATA_DIR` and `OPENFENCES_DESKTOP_DIR` set, the second
+  folder is the Desktop.
+  - The app never touches the real desktop view, the registry, the sign-in task or updates.
+  - It has its own single-instance mutex, so it runs beside a normal instance.
+  - It exits with code 3 if a sandbox folder is, contains or lies inside the real Desktop, the
+    storage folder or the settings folder.
+
 ## [0.1.9] - 2026-12-13
 
 ### Fixed

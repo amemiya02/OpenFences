@@ -1,3 +1,4 @@
+using OpenFences.App;
 using OpenFences.Core;
 using OpenFences.Interop;
 
@@ -15,16 +16,15 @@ internal static unsafe class ConflictDialog
     public static ConflictChoice Show(NameConflict conflict)
     {
         string fileName = Path.GetFileName(conflict.IncomingPath);
-        string where = !string.IsNullOrEmpty(conflict.ExistingFenceTitle)
-            ? $"\"{conflict.ExistingFenceTitle}\""
-            : "a fence";
-        string main = $"\"{fileName}\" already exists in {where}.";
-        string content = $"New item (Desktop): {Describe(conflict.IncomingPath)}\n" +
-                         $"Existing item ({conflict.ExistingFenceTitle ?? "Fence"}): {Describe(conflict.ExistingPath)}";
-        string replaceText = "Replace the existing item\nSend the existing item to the Recycle Bin and keep the new one.";
-        string keepText = $"Keep both items\nAdd the new item as \"{conflict.UniqueKeepBothName}\".";
+        string main = !string.IsNullOrEmpty(conflict.ExistingFenceTitle)
+            ? L.T("\"{0}\" already exists in \"{1}\".", fileName, conflict.ExistingFenceTitle)
+            : L.T("\"{0}\" already exists in a fence.", fileName);
+        string content = L.T("New item (Desktop): {0}\nExisting item ({1}): {2}",
+            Describe(conflict.IncomingPath), conflict.ExistingFenceTitle ?? L.T("Fence"), Describe(conflict.ExistingPath));
+        string replaceText = L.T("Replace the existing item\nSend the existing item to the Recycle Bin and keep the new one.");
+        string keepText = L.T("Keep both items\nAdd the new item as \"{0}\".", conflict.UniqueKeepBothName);
         string? verify = conflict.RemainingConflicts > 1
-            ? $"Do this for all {conflict.RemainingConflicts} conflicts"
+            ? L.T("Do this for all {0} conflicts", conflict.RemainingConflicts)
             : null;
 
         fixed (char* pTitle = "OpenFences")
@@ -70,9 +70,8 @@ internal static unsafe class ConflictDialog
         // Fallback if TaskDialogIndirect fails for any reason.
         int r = Native.MessageBoxW(0,
             $"{main}\n\n{content}\n\n" +
-            "Yes — replace the existing item (the old one goes to the Recycle Bin)\n" +
-            $"No — keep both (add as \"{conflict.UniqueKeepBothName}\")\n" +
-            "Cancel — leave the item on the desktop",
+            L.T("Yes — replace the existing item (the old one goes to the Recycle Bin)\nNo — keep both (add as \"{0}\")\nCancel — leave the item on the desktop",
+                conflict.UniqueKeepBothName),
             "OpenFences",
             Native.MB_YESNOCANCEL | Native.MB_ICONWARNING | Native.MB_SETFOREGROUND);
 
@@ -91,17 +90,17 @@ internal static unsafe class ConflictDialog
             if (Directory.Exists(path))
             {
                 var di = new DirectoryInfo(path);
-                return $"Folder, modified {di.LastWriteTime:g}";
+                return L.T("Folder, modified {0:g}", di.LastWriteTime);
             }
             if (File.Exists(path))
             {
                 var fi = new FileInfo(path);
-                return $"{FormatSize(fi.Length)}, modified {fi.LastWriteTime:g}";
+                return L.T("{0}, modified {1:g}", FormatSize(fi.Length), fi.LastWriteTime);
             }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
-        return "Unavailable";
+        return L.T("Unavailable");
     }
 
     private static string FormatSize(long bytes) => bytes switch

@@ -20,6 +20,9 @@ public sealed record DesktopSnapshot(IReadOnlyList<DesktopItem> Items, POINT Spa
 /// means a busy or hung Explorer can never stall fence rendering or input. The view is re-acquired
 /// transparently after Explorer restarts (RPC_E_DISCONNECTED and friends).
 ///
+/// In <see cref="App.AppPaths.Sandbox"/> mode the snapshot is a plain listing of the stand-in folder,
+/// and every call that would reach Explorer throws.
+///
 /// This is the documented, injection-free way to read and move desktop icons
 /// (IShellWindows::FindWindowSW(SWC_DESKTOP) → IShellBrowser → IShellView → IFolderView2).
 /// </summary>
@@ -62,6 +65,7 @@ public sealed class DesktopBridge : IDisposable
     /// <summary>Runs <paramref name="f"/> against the view, re-acquiring once if Explorer went away.</summary>
     private T WithView<T>(Func<IFolderView2, T> f)
     {
+        if (App.AppPaths.Sandbox) throw new InvalidOperationException("A sandbox must not touch Explorer's desktop.");
         for (int attempt = 0; ; attempt++)
         {
             try { return f(_view ??= Acquire()); }
@@ -101,7 +105,18 @@ public sealed class DesktopBridge : IDisposable
         finally { ComHelper.Dispose(windows); }
     }
 
-    public Task<DesktopSnapshot> SnapshotAsync() => InvokeAsync(() => WithView(Snapshot));
+    public Task<DesktopSnapshot> SnapshotAsync() => InvokeAsync(() =>
+        App.AppPaths.SandboxDesktop is { } dir ? ListFolder(dir) : WithView(Snapshot));
+
+    /// <summary>Sandbox: what Explorer's desktop would show if <paramref name="dir"/> were the Desktop folder.</summary>
+    private static DesktopSnapshot ListFolder(string dir)
+    {
+        var items = new List<DesktopItem>();
+        using var folder = FolderParser.Open(dir);
+        foreach (var path in Directory.EnumerateFileSystemEntries(dir, "*", new EnumerationOptions())) // skips hidden and system entries
+            if (DesktopStorage.Resolve(path, folder) is { } it) items.Add(it with { Stored = false });
+        return new DesktopSnapshot(items, default, 48, 0);
+    }
 
     private static unsafe DesktopSnapshot Snapshot(IFolderView2 view)
     {

@@ -58,6 +58,10 @@ internal sealed class DesktopStorage
         return new DesktopStorage(desk, dir, inside);
     }
 
+    /// <summary>Storage of a normal installation when it isn't inside the Desktop folder.</summary>
+    internal static string DefaultDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "OpenFences Storage");
+
     /// <summary>
     /// The storage folder must be on the Desktop's volume (moves are renames, never copies). It sits
     /// next to the user's other folders, visible, so the files are easy to find should OpenFences ever
@@ -68,8 +72,7 @@ internal sealed class DesktopStorage
     {
         if (Environment.GetEnvironmentVariable("OPENFENCES_STORAGE_DIR") is { Length: > 0 } env) return (env, false);
         if (Environment.GetEnvironmentVariable("OPENFENCES_DATA_DIR") is { Length: > 0 }) return (AppPaths.File("Storage"), false);
-        string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string candidate = Path.Combine(profile, "OpenFences Storage");
+        string candidate = DefaultDir;
         bool sameVolume = string.Equals(Path.GetPathRoot(candidate), Path.GetPathRoot(desk), StringComparison.OrdinalIgnoreCase);
         bool synced = new[] { "OneDrive", "OneDriveConsumer", "OneDriveCommercial" }
             .Select(Environment.GetEnvironmentVariable)
@@ -79,6 +82,9 @@ internal sealed class DesktopStorage
 
     /// <summary>True for a path directly inside the storage folder.</summary>
     public bool IsStored(string name) => DirOf(name).Equals(Dir, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Something of this item's name is stored already.</summary>
+    public bool HoldsName(string path) => Exists(Path.Combine(Dir, Path.GetFileName(path)));
 
     /// <summary>True for a real file or folder of the user's Desktop folder (not Public Desktop, not a virtual item).</summary>
     public bool IsMovable(string desktopName) =>
@@ -106,6 +112,14 @@ internal sealed class DesktopStorage
     }
 
     public enum Outcome { Moved, InUse, Failed }
+
+    private readonly HashSet<string> _asides = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Put aside by <see cref="SetAside"/>: the caller is about to recycle it.</summary>
+    public bool IsAside(string path) => _asides.Contains(path);
+
+    /// <summary>The caller is done with it: recycled, or it couldn't be.</summary>
+    public void ForgetAside(string aside) => _asides.Remove(aside);
 
     /// <summary>
     /// Paths some fence entry still names (e.g. an entry for a deleted file, kept so it can come back).
@@ -179,6 +193,7 @@ internal sealed class DesktopStorage
             int err = Marshal.GetLastPInvokeError();
             return err is 32 or 33 or 5 ? Outcome.InUse : Outcome.Failed;
         }
+        _asides.Add(aside);
         return Outcome.Moved;
     }
 
@@ -186,6 +201,7 @@ internal sealed class DesktopStorage
     public bool RestoreAside(string aside, string original)
     {
         OnInternalRename?.Invoke(aside, original);
+        ForgetAside(aside);
         if (Native.MoveFileEx(aside, original, 0)) return true;
         Log.Error($"Could not restore {original} from {aside} (error {Marshal.GetLastPInvokeError()}).");
         return false;
@@ -280,7 +296,7 @@ internal sealed class DesktopStorage
             for (int i = 0; i < items.Count; i++)
             {
                 string p = items[i];
-                if (!IsStored(p) || Exists(p) || !TryStripAsideSuffix(p, out string orig)) continue;
+                if (!TryStripAsideSuffix(p, out string orig) || !IsStored(p) || Exists(p)) continue; // cheapest test first
                 if (Exists(orig) && !claimed.Contains(orig))
                 {
                     items[i] = orig;
@@ -381,9 +397,10 @@ internal sealed class DesktopStorage
     public static bool Exists(string p) => File.Exists(p) || Directory.Exists(p);
 
     /// <summary>A fence item for a stored file, resolved without Explorer's desktop view.</summary>
-    public static DesktopItem? Resolve(string stored)
+    /// <param name="folder">Its folder, when many items are resolved at once.</param>
+    public static DesktopItem? Resolve(string stored, FolderParser? folder = null)
     {
-        var pidl = Pidl.FromPath(stored);
+        var pidl = folder?.Parse(Path.GetFileName(stored)) ?? Pidl.FromPath(stored);
         if (pidl is null) return null;
         string display = ShellOps.DisplayName(pidl) ?? Path.GetFileNameWithoutExtension(stored);
         return new DesktopItem(pidl, stored, display, default) { Stored = true };

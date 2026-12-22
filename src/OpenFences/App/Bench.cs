@@ -74,7 +74,7 @@ internal sealed class PerfRecorder
         for (int i = 0; i < 1_000_000; i++) { var c = grid.Cell(i % Math.Max(1, items)); acc += grid.HitTest(c.X + 1, c.Y + 1); }
         ms2.Stop();
         sb.AppendLine($"managed layout (Cell + HitTest) {ms2.Elapsed.TotalNanoseconds / 1_000_000:F1} ns/item  [{acc}]");
-        sb.AppendLine($"render target: {Environment.GetEnvironmentVariable("OPENFENCES_RENDER") ?? "software (default)"}");
+        sb.AppendLine($"render target: {AppPaths.NonEmpty("OPENFENCES_RENDER") ?? "software (default)"}");
 
         string path = AppPaths.File("bench.txt");
         File.WriteAllText(path, sb.ToString());

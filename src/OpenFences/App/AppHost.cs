@@ -19,6 +19,7 @@ internal sealed unsafe class AppHost : Win32Window
     private readonly uint _taskbarCreated = Native.RegisterWindowMessageW("TaskbarCreated");
     private Win32SyncContext _sync = null!;
     private FenceManager _mgr = null!;
+    private bool _bench;
     private nint _trayIcon;
 
     public static int Run(string[] args)
@@ -39,7 +40,18 @@ internal sealed unsafe class AppHost : Win32Window
             host._sync = new Win32SyncContext(host.Hwnd);
             SynchronizationContext.SetSynchronizationContext(host._sync);
             bool bench = args.Contains("--bench");
-            host._mgr = new FenceManager(host.Hwnd, host._sync) { BenchMode = bench, Perf = bench ? new PerfRecorder() : null };
+            host._bench = bench;
+            try { host._mgr = new FenceManager(host.Hwnd, host._sync) { BenchMode = bench, Perf = bench ? new PerfRecorder() : null }; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Starting without the layout would empty every fence, so nothing has been touched.
+                Log.Error("The layout can't be read", ex);
+                L.Init(null);
+                host.Message(L.T("OpenFences can't start, because its settings file can't be read right now:\n\n{0}\n\nYour fences and files are unchanged. Please close programs that may be using the file, then start OpenFences again.",
+                    LayoutStore.DefaultPath), Native.MB_ICONWARNING);
+                return 1;
+            }
+            L.Init(host._mgr.Document.Language); // before any window, menu or message box
             host._mgr.Watcher = new ChangeWatcher(host.Hwnd, WM_SHELLCHANGE);
             host.AddTrayIcon();
             AppDomain.CurrentDomain.UnhandledException += (_, e) =>
@@ -48,7 +60,8 @@ internal sealed unsafe class AppHost : Win32Window
                 host._mgr?.EmergencyRestore();
             };
             _ = host.StartAsync(bench);
-            if (!bench) _ = Task.Run(AutoStart.MigrateAndCache); // off the UI thread: runs schtasks
+            // Off the UI thread: runs schtasks. A sandbox must not touch the real task.
+            if (!bench && !AppPaths.Sandbox) _ = Task.Run(AutoStart.MigrateAndCache);
 
             MSG msg;
             while (Native.GetMessageW(&msg, 0, 0, 0) > 0)
@@ -79,6 +92,7 @@ internal sealed unsafe class AppHost : Win32Window
                 Native.PostQuitMessage(0);
                 return;
             }
+            if (AppPaths.Sandbox) return; // no update check, no autostart state
             // First automatic update check shortly after startup, so it never competes with it.
             Native.SetTimer(Hwnd, TimerUpdateCheck, 20_000, 0);
             // Keep the cached Start-with-Windows state current (it decides what happens at sign-out).
@@ -107,17 +121,17 @@ internal sealed unsafe class AppHost : Win32Window
             {
                 _available = latest;
                 if (interactive) PromptUpdate();
-                else if (latest.Tag != _mgr.Document.SkippedVersion) ShowBalloon($"OpenFences {latest.Version.ToString(3)} is available", "Click here to update.");
+                else if (latest.Tag != _mgr.Document.SkippedVersion) ShowBalloon(L.T("OpenFences {0} is available", latest.Version.ToString(3)), L.T("Click here to update."));
             }
             else if (interactive)
             {
-                Message($"You're up to date. OpenFences {Updater.Current.ToString(3)} is the latest version.", Native.MB_ICONINFORMATION);
+                Message(L.T("You're up to date. OpenFences {0} is the latest version.", Updater.Current.ToString(3)), Native.MB_ICONINFORMATION);
             }
         }
         catch (Exception ex)
         {
             Log.Error("Update check failed", ex);
-            if (interactive && !_restarting) Message($"Couldn't check for updates:\n{ex.Message}", Native.MB_ICONWARNING);
+            if (interactive && !_restarting) Message(L.T("Couldn't check for updates:\n{0}", ex.Message), Native.MB_ICONWARNING);
         }
         finally { _checking = false; }
     }
@@ -130,10 +144,8 @@ internal sealed unsafe class AppHost : Win32Window
         try
         {
             r = Message(
-                $"OpenFences {rel.Version.ToString(3)} is available (you have {Updater.Current.ToString(3)}).\n\n" +
-                "Yes — download, verify and install now (OpenFences restarts; your fences stay)\n" +
-                "No — skip this version\n" +
-                "Cancel — remind me later",
+                L.T("OpenFences {0} is available (you have {1}).\n\nYes — download, verify and install now (OpenFences restarts; your fences stay)\nNo — skip this version\nCancel — remind me later",
+                    rel.Version.ToString(3), Updater.Current.ToString(3)),
                 Native.MB_YESNOCANCEL | Native.MB_ICONINFORMATION);
         }
         finally { _prompting = false; }
@@ -160,13 +172,13 @@ internal sealed unsafe class AppHost : Win32Window
                 Native.PostMessageW(Hwnd, Native.WM_CLOSE, 0, 0);
                 return;
             }
-            Message("OpenFences can't update itself in its current folder (no write access).\nThe download page will open instead.", Native.MB_ICONWARNING);
+            Message(L.T("OpenFences can't update itself in its current folder (no write access).\nThe download page will open instead."), Native.MB_ICONWARNING);
             Process.Start(new ProcessStartInfo { FileName = rel.PageUrl, UseShellExecute = true });
         }
         catch (Exception ex)
         {
             Log.Error("Update failed", ex);
-            if (!_restarting) Message($"The update failed and nothing was changed:\n{ex.Message}", Native.MB_ICONWARNING);
+            if (!_restarting) Message(L.T("The update failed and nothing was changed:\n{0}", ex.Message), Native.MB_ICONWARNING);
         }
         finally
         {
@@ -212,6 +224,10 @@ internal sealed unsafe class AppHost : Win32Window
         {
             case Win32SyncContext.WM_DISPATCH:
                 _sync.Drain();
+                return 0;
+            case not (WM_QUERYENDSESSION or Native.WM_CLOSE) when _mgr is null:
+                // While Run waits for the layout, Windows lets in messages that are sent rather than posted.
+                handled = false;
                 return 0;
             case Native.WM_TIMER when (nuint)w == TimerUpdateCheck:
                 Native.KillTimer(Hwnd, TimerUpdateCheck);
@@ -260,6 +276,11 @@ internal sealed unsafe class AppHost : Win32Window
                 // start with Windows, fenced files stay in storage: no flash at the next sign-in.
                 // Not when an installer/uninstaller closes us through Restart Manager (ENDSESSION_CLOSEAPP):
                 // then we may never run again.
+                if (_mgr is null)
+                {
+                    if (!_bench) AutoStart.ScheduleStorageRestore("signed out while starting");
+                    return 1;
+                }
                 _mgr.Shutdown(keepStored: ((long)l & ENDSESSION_CLOSEAPP) == 0 && AutoStart.WillRunAtSignIn, sessionEnding: true);
                 return 1;
             case WM_ENDSESSION:
@@ -313,21 +334,32 @@ internal sealed unsafe class AppHost : Win32Window
         {
             if (_available is { } upd)
             {
-                Native.AppendMenuW(m, _updating || _prompting ? Native.MF_GRAYED : 0, 20, $"Update to {upd.Version.ToString(3)} available…");
+                Native.AppendMenuW(m, _updating || _prompting ? Native.MF_GRAYED : 0, 20, L.T("Update to {0} available…", upd.Version.ToString(3)));
                 Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
             }
-            Native.AppendMenuW(m, 0, 1, "New fence");
-            Native.AppendMenuW(m, _mgr.FencesVisible ? Native.MF_CHECKED : 0, 2, "Show fences");
-            Native.AppendMenuW(m, _mgr.Document.HoverPeek ? Native.MF_CHECKED : 0, 3, "Peek rolled-up fences on hover");
-            Native.AppendMenuW(m, 0, 4, "Refresh desktop icons");
+            uint early = _mgr.WindowsBuilt ? 0 : Native.MF_GRAYED; // start-up is about to create a window for every fence
+            Native.AppendMenuW(m, early, 1, L.T("New fence"));
+            Native.AppendMenuW(m, early, 8, L.T("New folder portal…"));
+            Native.AppendMenuW(m, early | (_mgr.FencesVisible ? Native.MF_CHECKED : 0), 2, L.T("Show fences"));
+            Native.AppendMenuW(m, _mgr.Document.HoverPeek ? Native.MF_CHECKED : 0, 3, L.T("Peek rolled-up fences on hover"));
+            Native.AppendMenuW(m, 0, 4, L.T("Refresh desktop icons"));
             Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-            Native.AppendMenuW(m, AutoStart.IsEnabled ? Native.MF_CHECKED : 0, 6, "Start with Windows");
-            Native.AppendMenuW(m, 0, 5, "Open settings folder");
-            Native.AppendMenuW(m, _updating || _checking ? Native.MF_GRAYED : 0, 21, _updating ? "Updating…" : _checking ? "Checking…" : "Check for updates");
-            Native.AppendMenuW(m, _mgr.Document.CheckForUpdates ? Native.MF_CHECKED : 0, 22, "Check for updates automatically");
-            Native.AppendMenuW(m, 0, 7, $"About OpenFences {Updater.Current.ToString(3)}");
+            if (!AppPaths.Sandbox)
+                Native.AppendMenuW(m, AutoStart.IsEnabled ? Native.MF_CHECKED : 0, 6, L.T("Start with Windows"));
+            // Language names stay in their own language, so a wrong choice can always be undone.
+            nint languages = Native.CreatePopupMenu(); // owned (and destroyed) by m
+            string? language = _mgr.Document.Language;
+            Native.AppendMenuW(languages, language is null ? Native.MF_CHECKED : 0, 30, L.T("Windows default"));
+            Native.AppendMenuW(languages, language == "en" ? Native.MF_CHECKED : 0, 31, "English");
+            Native.AppendMenuW(languages, language == "zh-Hans" ? Native.MF_CHECKED : 0, 32, "简体中文");
+            Native.AppendMenuW(m, Native.MF_POPUP, (nuint)languages, L.T("Language"));
+            Native.AppendMenuW(m, 0, 5, L.T("Open settings folder"));
+            Native.AppendMenuW(m, _updating || _checking || AppPaths.Sandbox ? Native.MF_GRAYED : 0, 21,
+                _updating ? L.T("Updating…") : _checking ? L.T("Checking…") : L.T("Check for updates"));
+            Native.AppendMenuW(m, _mgr.Document.CheckForUpdates ? Native.MF_CHECKED : 0, 22, L.T("Check for updates automatically"));
+            Native.AppendMenuW(m, 0, 7, L.T("About OpenFences {0}", Updater.Current.ToString(3)));
             Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-            Native.AppendMenuW(m, 0, 9, "Exit (icons stay where the fences were)");
+            Native.AppendMenuW(m, 0, 9, L.T("Exit (icons stay where the fences were)"));
 
             Native.GetCursorPos(out var pt);
             Native.SetForegroundWindow(Hwnd); // required so the menu closes when clicking elsewhere
@@ -358,11 +390,23 @@ internal sealed unsafe class AppHost : Win32Window
             case 7:
                 Process.Start(new ProcessStartInfo { FileName = "https://github.com/amemiya02/OpenFences", UseShellExecute = true });
                 break;
+            case 8: _mgr.CreatePortalInteractive(); break;
             case 20: PromptUpdate(); break;
             case 21: _ = CheckForUpdatesAsync(interactive: true); break;
             case 22: _mgr.Document.CheckForUpdates = !_mgr.Document.CheckForUpdates; _mgr.ScheduleSave(); break;
+            case 30: SetLanguage(null); break;
+            case 31: SetLanguage("en"); break;
+            case 32: SetLanguage("zh-Hans"); break;
             case 9: Native.PostQuitMessage(0); break;
         }
+    }
+
+    private void SetLanguage(string? language)
+    {
+        _mgr.Document.Language = language;
+        L.Init(language);
+        _mgr.OnLanguageChanged();
+        _mgr.ScheduleSave();
     }
 }
 

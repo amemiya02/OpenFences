@@ -206,15 +206,17 @@ internal static unsafe class ShellOps
         cm.InvokeCommand(&ici);
     }
 
-    public static string? DesktopDirectory()
-    {
-        return Native.SHGetKnownFolderPath(ShellGuids.FOLDERID_Desktop, 0, 0, out nint p) >= 0 ? Native.TakeCoTaskString(p) : null;
-    }
+    /// <summary>The user's Desktop folder (the stand-in folder in <see cref="AppPaths.Sandbox"/> mode).</summary>
+    public static string? DesktopDirectory() => AppPaths.SandboxDesktop ?? RealDesktopDirectory();
 
-    public static string? PublicDesktopDirectory()
-    {
-        return Native.SHGetKnownFolderPath(ShellGuids.FOLDERID_PublicDesktop, 0, 0, out nint p) >= 0 ? Native.TakeCoTaskString(p) : null;
-    }
+    /// <summary>The desktop folder shared by all users; a sandbox has none.</summary>
+    public static string? PublicDesktopDirectory() => AppPaths.Sandbox ? null : RealPublicDesktopDirectory();
+
+    internal static string? RealDesktopDirectory() => KnownFolder(ShellGuids.FOLDERID_Desktop);
+    internal static string? RealPublicDesktopDirectory() => KnownFolder(ShellGuids.FOLDERID_PublicDesktop);
+
+    private static string? KnownFolder(Guid id) =>
+        Native.SHGetKnownFolderPath(id, 0, 0, out nint p) >= 0 ? Native.TakeCoTaskString(p) : null;
 
     private static string? s_desktopDisplayName;
 
@@ -293,22 +295,16 @@ internal static unsafe class ShellOps
         if (!ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase)) return null;
         try
         {
+            var file = ReadMovable(path);
             var link = ComHelper.Create<IShellLinkW>(ShellGuids.CLSID_ShellLink, Native.CLSCTX_INPROC_SERVER);
             try
             {
-                var pf = (IPersistFile)link;
-                int hr;
-                fixed (char* pPath = path)
-                    hr = pf.Load(pPath, 0 /*STGM_READ*/);
-                if (hr < 0)
-                {
-                    if (hr is unchecked((int)0x80030020) /*STG_E_SHAREVIOLATION*/
-                        or unchecked((int)0x80030021) /*STG_E_LOCKVIOLATION*/
-                        or unchecked((int)0x80070020) /*ERROR_SHARING_VIOLATION*/
-                        or unchecked((int)0x80070021) /*ERROR_LOCK_VIOLATION*/)
-                        locked = true;
-                    return null;
-                }
+                nint stream;
+                fixed (byte* p = file) stream = Native.SHCreateMemStream(p, (uint)file.Length);
+                if (stream == 0) return null;
+                int hr = ((IPersistStream)link).Load(stream);
+                Marshal.Release(stream);
+                if (hr < 0) return null;
 
                 char* targetBuf = stackalloc char[1024];
                 targetBuf[0] = '\0';
@@ -345,9 +341,24 @@ internal static unsafe class ShellOps
             finally { ComHelper.Dispose(link); }
         }
         catch (COMException) { return null; }
-        catch (IOException) { locked = true; return null; }
+        catch (IOException ex) { locked = IsInUse(ex); return null; }
         catch (UnauthorizedAccessException) { return null; }
     }
+
+    /// <summary>
+    /// Reads a file without keeping anyone from moving or deleting it meanwhile. IPersistFile::Load does
+    /// (measured), and shortcuts are read on worker threads while the UI thread moves them into storage.
+    /// </summary>
+    private static byte[] ReadMovable(string path)
+    {
+        using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        var bytes = new byte[f.Length];
+        f.ReadExactly(bytes);
+        return bytes;
+    }
+
+    private static bool IsInUse(IOException ex) =>
+        ex.HResult is unchecked((int)0x80070020) /*ERROR_SHARING_VIOLATION*/ or unchecked((int)0x80070021) /*ERROR_LOCK_VIOLATION*/;
 
     private static ShortcutTarget? ReadUrlShortcut(string path, out bool locked)
     {
@@ -356,7 +367,8 @@ internal static unsafe class ShellOps
         {
             string url = "", icon = "";
             int iconIndex = 0;
-            foreach (var line in File.ReadLines(path))
+            using var text = new StreamReader(new MemoryStream(ReadMovable(path)));
+            while (text.ReadLine() is { } line)
             {
                 var trimmed = line.Trim();
                 if (trimmed.StartsWith("URL=", StringComparison.OrdinalIgnoreCase))
@@ -371,7 +383,7 @@ internal static unsafe class ShellOps
             }
             return url.Length > 0 || icon.Length > 0 ? new ShortcutTarget(url, "", icon, iconIndex) : null;
         }
-        catch (IOException) { locked = true; return null; }
+        catch (IOException ex) { locked = IsInUse(ex); return null; }
         catch (UnauthorizedAccessException) { return null; }
     }
 

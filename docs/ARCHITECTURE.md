@@ -81,6 +81,24 @@ Since 0.1.4, a fenced **file** leaves the Desktop folder instead.
 * Startup reconciles storage. An unclaimed file whose desktop-path entry still exists (a crash
   between the move and the save) is re-attached to that entry. Anything else unclaimed goes back
   to the desktop. Names claimed by any fence entry are never reused for a new item.
+* While OpenFences runs, a file in storage that no fence claims can't be seen anywhere: a drop whose
+  Replace/Skip question stayed open for longer than the drop is followed, or an export saved next to a
+  fenced document. Once it is closed and unchanged for about 10 s (`StrayFinder`), it is **added to a
+  fence where it lies**: the fence of its drop, else one with an item it belongs to (`app.db-wal` beside
+  `app.db`), else the first one. It is never moved, because the program that wrote it may save to the
+  same path again. Only without any normal fence does it go to the desktop (a folder with more than 300
+  entries not even then, it waits for the exit). Partial downloads, hidden files and `~$` files
+  are skipped, and in synced storage so is everything that wasn't dropped in this session: another PC may
+  have it in a fence.
+* A rename is followed only if the old path is gone, or if only upper and lower case change.
+  Programs that keep a backup by renaming (`x.blend` → `x.blend1`) would otherwise pull the fence entry
+  away from the document. If the old path comes back within 3 s, the entry returns to it.
+* A new file in storage belongs to the newest waiting drop that predicted its name (or its
+  "Keep both" name), else to the newest drop. A drop that has waited for more than 30 s, or is over,
+  takes only names it predicted. A drop that couldn't predict any (a mail attachment) takes what is new
+  until 3 minutes after it stopped waiting. Lock and temp files are only taken if they were predicted.
+* An exit sets `returningFiles` in the layout before the first file moves and clears it with the last
+  save. If the process is killed in between, the next start follows each file to where it is now.
 * All storage moves and their fence-entry updates run under one lock, which they share with
   `EmergencyRestore`, so a crash on another thread can't interleave with them. The layout is saved
   right after every move.
@@ -96,6 +114,8 @@ Since 0.1.4, a fenced **file** leaves the Desktop folder instead.
   appeared 0 times, polling the list-view item count continuously. A forced kill left the file in
   storage, and the next start resumed it. A drop from a folder landed in storage without ever
   appearing on the desktop.
+* **Portals are outside all of this.** A portal owns no files (§3.3). Entries found in a portal's
+  item list (an edited or damaged layout) are dropped before reconciling.
 
 ### 3.2 Icon parking (fallback)
 
@@ -141,6 +161,96 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
   `::{645FF040-…}` for the Recycle Bin), which survives reboots and covers both the user's and
   the public desktop.
 
+### 3.3 Folder portals
+
+A portal is a fence with `FolderPath` set. It shows that folder live and keeps `Items` empty.
+
+* `FolderPortal` only reads the folder. Nothing in it knows about storage or the layout.
+* Listing, resolving and watching run on the portal's own STA thread, and its icons come from its
+  own `IconLoader`: any of these calls can hang for half a minute on an unreachable server.
+* **No handle is kept inside the folder.** A `FileSystemWatcher` on `A\B\C` makes Windows refuse to
+  rename `A` or `A\B` (measured). Changes come from `SHChangeNotifyRegister` instead: Explorer holds
+  the handle and lets go when the rename goes through the shell. Programs that don't use the shell
+  (`ren`, scripts, git) still can't rename a folder above an open portal on a fixed drive. The price is
+  speed: a change made outside Explorer shows up after 1-2 s (measured), not at once.
+* Changes made in the first few milliseconds after registering are lost (measured), so the portal
+  lists once more 2 s later. Every 15 s it also compares the folder's own time, because nobody reports
+  a renamed parent, a vanished drive or an Explorer restart.
+* Removable and CD drives get no registration, only a new listing every 15 s, so that nothing is in
+  the way of "Safely remove".
+* A missing folder is reported in the fence and retried every 15 s. While a server hasn't answered for
+  20 s, drops, *Open folder* and item commands are refused: each would hang the UI thread.
+* Icons of about four screens (at least 100) stay in memory, the least recently drawn go first.
+* Up to 2,000 items, folders first, in the fence's sort order. Hidden and system entries are
+  skipped, and at most 50,000 entries are considered.
+* Drops go to the folder's own drop target, and a drag out is a plain shell drag, so Explorer's
+  move and copy rules apply.
+* A folder that is, or lies inside, a storage folder can't be shown: a file moved or deleted there
+  would vanish from its fence. A portal of a folder above the storage folder doesn't list it.
+* A folder that a portal shows, or that contains one, can't be put into a fence: the move would break
+  the portal.
+
+### 3.4 Collecting new desktop items
+
+A fence may have a rule: kinds (`ItemKinds`) and/or a name pattern. `AutoCollector` (Core, no file
+access) decides; `DesktopCollector` runs it off the UI thread and feeds it what names can't tell.
+
+* Only **new** items are collected. **In doubt an item counts as known and stays on the desktop.**
+* Start-up and an Explorer restart disarm the collector. For 15 s, and one more pass, everything on
+  the desktop just becomes known.
+* `ItemHistory` follows files by volume and file id, so a renamed desktop item, or a file cut from a
+  fence and pasted on the desktop, is not new. An item that arrived within the last minute stays new
+  when renamed. A file gone for less than 10 s (save by delete and rewrite) is not forgotten.
+  The history is kept only while some rule is active.
+* Items that OpenFences itself puts on the desktop are marked as known.
+* A new item must be unchanged and openable for 2 s (files) or 10 s (folders). Incomplete downloads,
+  Office lock files and files with a partial sibling (`x.zip` beside `x.zip.part`) wait. While an item
+  stays blocked it is looked at less and less often, from every second to every 30 s.
+* A folder with more than 300 entries is never collected: there is no cheap way to tell whether it is
+  still being written.
+* A name that storage already holds stays on the desktop. An editor that saves to the old desktop path
+  would otherwise pile up `notes (2).txt`, `notes (3).txt`.
+* Until the collector is armed it also reads the Desktop folders directly, because Explorer's first
+  list can be incomplete. While the Desktop folder can't be reached, a pass does nothing.
+* Nothing moves while fences are hidden, a mouse button is down or a desktop label is being edited.
+* A name-pattern match beats a kind match, then the first fence wins. A folder that a portal shows,
+  or that contains one, is never collected.
+* Collected items join the fence the same way as dragged ones, so §3.1 and §3.2 apply. On a
+  OneDrive-synced Desktop that means the hidden `Desktop\.OpenFences`, which syncs as well: the item
+  also leaves the visible desktop of the user's other PCs.
+* **Collect matching items now** skips the new-item test, but not the incomplete-file one.
+
+### 3.5 Layout backup
+
+An empty layout makes start-up reconciliation return every stored file to the desktop, so the
+layout must not be lost quietly.
+
+* `Save` writes a temp file, flushes it to disk, then replaces `layout.json`.
+* Before that, the current `layout.json` gets a second name, `layout.json.bak` (a hard link, so nothing
+  is written twice). The backup is therefore the layout before the last save, and there is never a
+  moment without a good file. A damaged layout, or one without fences, never becomes the backup.
+* A damaged `layout.json` is kept as `layout.json.corrupt` and the backup is loaded instead. A
+  missing one is also recovered from the backup. The recovered layout is saved at once.
+* The backup may name files in storage that a normal exit has since returned to the desktop. After a
+  recovery, such an entry follows its file.
+* A `layout.json` that another program has locked is retried for 3 s. If it stays locked, OpenFences
+  says so and doesn't start: starting without fences would be worse.
+* Benchmarks and probes load the layout read-only and write none of these files.
+
+### 3.6 Sandbox mode
+
+Active when both `OPENFENCES_DATA_DIR` and `OPENFENCES_DESKTOP_DIR` are set, so a build can be run
+next to a real instance without touching real files.
+
+* The second folder is the Desktop: the snapshot is a listing of it, watched by a
+  `FileSystemWatcher`. There is no Public Desktop.
+* No parking, folder flags, icon positioning, orphan recovery or WinEvent hook. No registry, sign-in
+  task or update check. Storage is inside the data folder unless `OPENFENCES_STORAGE_DIR` is set.
+* The single-instance mutex carries a hash of the data folder.
+* `SandboxGuard` refuses to start (exit code 3) if a sandbox folder is, contains or lies inside the
+  real Desktop, Public Desktop, storage folder or `%LOCALAPPDATA%\OpenFences`, compared after links
+  are resolved. The only other arguments accepted are `--bench` and `--restore-storage`.
+
 ### Invariants (do not break)
 
 1. **No OpenFences process means a normal desktop.** On exit, stored files are moved back,
@@ -161,14 +271,21 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
    shell folders only allow LINK. External drops are forwarded to the storage folder's own drop
    target, then adopted by what *arrives* (`ArrivalMatcher`), never by a guessed file name.
 5. Test, benchmark and diagnostic modes never write the user's layout or change Explorer
-   settings, and `OPENFENCES_DATA_DIR` isolates them completely.
+   settings. `OPENFENCES_DATA_DIR` alone redirects OpenFences' own files (layout, log, reports,
+   storage), but a normal run still works on the real Desktop. Only sandbox mode (§3.6) isolates
+   a run completely.
 6. Deleted items are **not** removed from their fence. Apps that save via delete+rename would
-   otherwise lose fence membership. Missing items are simply not drawn.
+   otherwise lose fence membership. Missing items are simply not drawn. (A portal is different: it
+   mirrors its folder.)
 7. Never let an exception unwind through `WndProc`. It runs on a thread whose input queue is
    attached to Explorer's.
 8. **Never copy, never overwrite.** Moves into and out of storage are same-volume renames
    (`MoveFileExW` without `MOVEFILE_COPY_ALLOWED`). A clash gets `name (2)`. The only deletion
    is an updated shortcut replacing its predecessor, and that one goes to the Recycle Bin.
+9. **A portal's files are never OpenFences' files.** They are never moved into storage on the
+   portal's account, parked, or touched on exit or fence removal. Only the user's own actions
+   (drop, drag, rename, delete) change them.
+10. **Auto-collect never takes an item that was already there.** In doubt it stays on the desktop.
 
 ## 4. Threads
 
@@ -178,15 +295,27 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
 | `DesktopBridge` | STA | every IFolderView2 call (cross-process into Explorer) |
 | `IconLoader` ×2–4 | STA, normal priority | `IShellItemImageFactory` (thumbnails can be slow). Shared LIFO queue, so visible icons load first and one slow provider doesn't block the rest |
 | `Wallpaper` | STA, below-normal priority | `IDesktopWallpaper` + WIC decode + blur |
+| `OpenFences.Start …` | STA, short-lived | start-up only: layout, fonts and renderer warm-up, storage, icon cache, resolving stored items, and up to 8 `Check` threads for items and shortcut targets |
+| `OpenFences.Portal`, one per portal | STA | lists, resolves and watches that portal's folder |
+| `IconLoader` ×2, one set per portal | STA | that portal's icons, so a slow folder holds up no other fence |
+| thread pool | MTA | the auto-collect pass (opens desktop files), shortcut and icon change checks, cache saves |
 
 Async results come back to the UI thread through `Win32SyncContext`, a `SynchronizationContext`
 that posts to the host window, so UI code uses plain `await`.
 
 ## 5. Performance budget
 
-* **Start-up (measured, 33 fenced items, NativeAOT):** process start → fence windows 0.17 s →
-  stored items with cached icons painted 0.27 s → Explorer's desktop read 0.30 s → all icons
-  re-extracted 0.55 s. Stored items and the icon cache (`iconcache.bin`) need no answer from
+* **Start-up runs in parallel.** `StartupPrefetch` begins in `Program.Main`, before the UI exists.
+  Right after sign-in nothing is in the file cache, and loading one thing after another on the UI
+  thread was slow. Fonts, layout, icon cache, storage, stored items, shortcut checks and wallpaper
+  now load side by side, and the UI thread waits only for what it needs next (at most 2 s for the
+  shortcut checks, so a dead network share can't hold it). The `Startup:` log line shows when each
+  step was ready. Items in the storage folder are parsed relative to their folder, which is much
+  cheaper than parsing full paths.
+* **Warm start (measured, 33 fenced shortcuts, NativeAOT, sandbox mode, median of 15):** process start →
+  fence windows 0.23 s → stored items with cached icons painted 0.24 s → all icons re-extracted
+  0.31 s. The build before the parallel start, run alternately on the same PC: 0.29, 0.36 and 0.42 s.
+  The first start after sign-in took 4–12 s with the 0.1 versions; 0.2.0 has not been measured there yet. Stored items and the icon cache (`iconcache.bin`) need no answer from
   Explorer, so the fences are complete even while Explorer is still busy after sign-in.
 * **Start with Windows is a sign-in task**, not a Run entry. Explorer launches Run entries late and
   serially (measured: 37 s after the desktop appeared, 11th of 12 user entries). A per-user
@@ -194,14 +323,15 @@ that posts to the host window, so UI code uses plain `await`.
   Explorer has a desktop, start-up waits for the desktop window and retries the first snapshot.
 
 * **Idle: effectively zero** when every fenced item is stored. The 3 s audit returns at once when
-  nothing is parked; measured 0–16 ms of CPU over 30 s, with about 21–26 MB private memory.
+  nothing is parked; measured 0–16 ms of CPU over 30 s, with about 24 MB private memory
+  (29 MB with a portal of 60 files and a collect rule).
   With parked items (Public Desktop shortcuts, virtual items, files in use) the audit costs about
   0.1 % of one core.
 * **Rendering** (`--bench`, software render target): 0.8 ms per frame to rasterise, about 0.4 ms
   of managed draw calls, 120 B allocated per frame and no garbage collection. Rendering happens only on change. The animation timer runs only while a
   scroll or roll-up animation is moving, and stops as soon as it settles.
 * Rendering cost scales with *visible* items: off-screen cells are culled before any draw call.
-* Saves are debounced (600 ms) and atomic (temp file + replace). Refreshes are debounced
+* Saves are debounced (600 ms) and atomic (temp file, flush to disk, replace). Refreshes are debounced
   (200 ms) and coalesced.
 * Shell change notifications (`SHChangeNotifyRegister`) drive item refreshes. Note that Explorer's
   file-system notifications can stop working machine-wide (observed during testing, in every
@@ -227,10 +357,7 @@ that posts to the host window, so UI code uses plain `await`.
 1. Draw a new fence by right-dragging on the desktop. Needs a `WH_MOUSE_LL` hook on its own
    thread; the hit test against cached icon rects keeps the hook callback O(1).
 2. Double-click the desktop to hide or show all icons (same hook).
-3. Rules: auto-sort new desktop items into fences by type, name pattern or date.
-4. Folder portals: a fence that mirrors any folder (`IShellFolder` enumeration + change notify).
-5. Desktop pages: swipe between whole fence layouts.
-6. Per-fence appearance beyond transparency (shipped in 0.1.1): tint, title alignment. Settings
-   window.
-7. DirectComposition presenter to replace `UpdateLayeredWindow` copies, for 120 Hz animation.
-8. Installer (MSIX), code signing, and win-arm64 builds.
+3. Desktop pages: swipe between whole fence layouts.
+4. More per-fence appearance, such as title alignment. Settings window.
+5. DirectComposition presenter to replace `UpdateLayeredWindow` copies, for 120 Hz animation.
+6. Installer (MSIX), code signing, and win-arm64 builds.
