@@ -183,20 +183,20 @@ public sealed class SandboxTests : SandboxApp
         Start();
         nint fence = Windows().Single(w => Title(w) == "OpenFences fence");
         void Click(int x, int y) { PostMessageW(fence, 0x0201 /*WM_LBUTTONDOWN*/, 1, y << 16 | x); PostMessageW(fence, 0x0202 /*WM_LBUTTONUP*/, 0, y << 16 | x); }
-        void Type(string name, Action<nint> finish)
+        void Type(Func<string, string> name, Action<nint> finish)
         {
             PostMessageW(fence, 0x0100 /*WM_KEYDOWN*/, 0x71 /*F2*/, 0);
             nint box = 0;
-            Until(() => (box = Windows().Find(w => Class(w) == "Edit")) != 0, "the text box", 5);
-            SendMessageW(box, 0x000C /*WM_SETTEXT*/, 0, name);
+            Until(() => (box = Windows().Find(w => Class(w) == "Edit")) != 0 && Text(box) != "", "the text box", 5);
+            SendMessageW(box, 0x000C /*WM_SETTEXT*/, 0, name(Text(box)));
             finish(box);
             Until(() => Windows().TrueForAll(w => Class(w) != "Edit"), "the end of the text box", 5);
         }
-        Type("forgotten", box => PostMessageW(box, 0x0100, 0x1B /*Esc*/, 0));
-        Type("new", _ => Click(200, 150));
+        Type(_ => "forgotten", box => PostMessageW(box, 0x0100, 0x1B /*Esc*/, 0));
+        Type(_ => "new", _ => Click(200, 150));
         Until(() => Layout.Fences[0].Title == "new", "the new title", 5);
         Click(50, 70); // the item
-        Type("b.txt", _ => Click(200, 150));
+        Type(shown => shown.Replace("a", "b"), _ => Click(200, 150)); // "a", unless Explorer shows file extensions
         Until(() => Files(Storage) == "b.txt", "the new name", 5);
         Exit();
         Assert.Equal("b.txt", Files(_desktop));
@@ -231,7 +231,7 @@ public sealed class SandboxTests : SandboxApp
         (int, int) Corner() => (Place(fence).X, Place(fence).Y); // the height may still be on its way
         PostMessageW(fence, down, 1, item);
         PostMessageW(fence, up, 0, item);
-        Assert.Equal("a.txt", NameToEdit());
+        Assert.Equal("a", Path.GetFileNameWithoutExtension(NameToEdit())); // Explorer hides extensions or not
 
         PostMessageW(fence, twice, 1, title); // rolls it up; the item is still selected
         Until(() => Layout.Fences[0].RolledUp, "rolling up", 5);
