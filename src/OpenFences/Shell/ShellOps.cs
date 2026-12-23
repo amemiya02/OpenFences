@@ -12,7 +12,7 @@ namespace OpenFences.Shell;
 /// </summary>
 internal static unsafe class ShellOps
 {
-    private const uint CMF_NORMAL = 0, CMF_EXPLORE = 0x4, CMF_CANRENAME = 0x10, CMF_EXTENDEDVERBS = 0x100;
+    private const uint CMF_NORMAL = 0, CMF_CANRENAME = 0x10, CMF_EXTENDEDVERBS = 0x100;
     private const uint CMIC_MASK_UNICODE = 0x4000, CMIC_MASK_PTINVOKE = 0x20000000, CMIC_MASK_SHIFT_DOWN = 0x10000000,
         CMIC_MASK_CONTROL_DOWN = 0x40000000, CMIC_MASK_ASYNCOK = 0x00100000;
     private const uint GCS_VERBW = 4;
@@ -88,24 +88,6 @@ internal static unsafe class ShellOps
             int hr = folder.GetUIObjectOf(hwnd, arr.Count, arr.Ptr, typeof(IContextMenu).GUID, 0, out nint p);
             return ComHelper.TryWrap<IContextMenu>(hr, p);
         });
-
-    /// <summary>The IDataObject Explorer would hand out when dragging <paramref name="path"/> (AddRef'd), or 0.</summary>
-    public static nint DataObjectForPath(string path)
-    {
-        if (Native.SHParseDisplayName(path, 0, out nint abs, 0, out _) < 0) return 0;
-        try
-        {
-            if (Native.SHBindToParent(abs, typeof(IShellFolder).GUID, out nint pFolder, out nint child) < 0) return 0;
-            var folder = ComHelper.Wrap<IShellFolder>(pFolder);
-            try
-            {
-                var iid = new Guid("0000010E-0000-0000-C000-000000000046");
-                return folder.GetUIObjectOf(0, 1, &child, iid, 0, out nint p) >= 0 ? p : 0;
-            }
-            finally { ComHelper.Dispose(folder); }
-        }
-        finally { Native.CoTaskMemFree(abs); }
-    }
 
     /// <summary>Returns an AddRef'd IDataObject for drag &amp; drop / clipboard.</summary>
     public static nint GetDataObject(IReadOnlyList<Pidl> pidls, nint hwnd) =>
@@ -230,56 +212,59 @@ internal static unsafe class ShellOps
         return s_desktopDisplayName;
     }
 
-    private static ushort s_cfDropDescription;
-
     /// <summary>
     /// Reads the shell's CFSTR_DROPDESCRIPTION ("DropDescription") format from an IDataObject,
     /// populated by Explorer's IDropTarget::DragOver to describe the hovered target.
     /// </summary>
     public static bool TryReadDropDescription(nint dataObject, out int imageType, out string insert)
     {
-        imageType = -1;
-        insert = "";
-        if (dataObject == 0) return false;
-        if (s_cfDropDescription == 0) s_cfDropDescription = (ushort)Native.RegisterClipboardFormatW("DropDescription");
-        if (s_cfDropDescription == 0) return false;
+        (int Type, string Insert) found = (-1, "");
+        bool ok = WithGlobalData(dataObject, "DropDescription", (p, size) =>
+        {
+            if (size < sizeof(DROPDESCRIPTION)) return;
+            var desc = (DROPDESCRIPTION*)p;
+            var text = new ReadOnlySpan<char>(desc->szInsert, 260);
+            found = (desc->type, text[..(text.IndexOf('\0') is >= 0 and var end ? end : 260)].ToString());
+        });
+        (imageType, insert) = found;
+        return ok;
+    }
 
-        if (Marshal.QueryInterface(dataObject, typeof(IDataObjectCom).GUID, out nint pObj) < 0 || pObj == 0)
-            return false;
-        var obj = ComHelper.Wrap<IDataObjectCom>(pObj);
+    /// <summary>The files on the clipboard were cut, not copied.</summary>
+    public static bool IsCut(nint dataObject)
+    {
+        uint effect = 0;
+        WithGlobalData(dataObject, "Preferred DropEffect", (p, size) => { if (size >= 4) effect = *(uint*)p; });
+        return (effect & DropEffect.Move) != 0 && (effect & DropEffect.Copy) == 0;
+    }
+
+    private static bool WithGlobalData(nint dataObject, string format, Action<nint, int> read)
+    {
+        if (dataObject == 0 || Marshal.QueryInterface(dataObject, typeof(IDataObjectCom).GUID, out nint p) < 0 || p == 0) return false;
+        var obj = ComHelper.Wrap<IDataObjectCom>(p);
         try
         {
-            var fmt = new FORMATETC { cfFormat = s_cfDropDescription, dwAspect = 1 /*DVASPECT_CONTENT*/, lindex = -1, tymed = 1 /*TYMED_HGLOBAL*/ };
+            var fmt = new FORMATETC { cfFormat = (ushort)Native.RegisterClipboardFormatW(format), dwAspect = 1 /*DVASPECT_CONTENT*/, lindex = -1, tymed = 1 /*TYMED_HGLOBAL*/ };
             STGMEDIUM med = default;
-            if (obj.GetData(&fmt, &med) < 0 || med.tymed != 1 || med.data == 0) return false;
+            if (obj.GetData(&fmt, &med) < 0) return false;
             try
             {
-                nint ptr = Native.GlobalLock(med.data);
-                if (ptr == 0) return false;
-                try
-                {
-                    var desc = (DROPDESCRIPTION*)ptr;
-                    imageType = desc->type;
-                    int len = 0;
-                    while (len < 260 && desc->szInsert[len] != '\0') len++;
-                    insert = new string(desc->szInsert, 0, len);
-                    return true;
-                }
+                nint data = med.tymed == 1 && med.data != 0 ? Native.GlobalLock(med.data) : 0;
+                if (data == 0) return false;
+                try { read(data, (int)Math.Min(int.MaxValue, Native.GlobalSize(med.data))); }
                 finally { Native.GlobalUnlock(med.data); }
+                return true;
             }
             finally { Native.ReleaseStgMedium(&med); }
         }
         finally { ComHelper.Dispose(obj); }
     }
 
-    /// <summary>Obtains the shell IDropTarget for a desktop child item (e.g. Recycle Bin).</summary>
-    public static IDropTarget? GetDesktopItemDropTarget(Pidl pidl, nint hwnd = 0)
-    {
-        using var pin = pidl.Pin();
-        nint child = pin.Ptr;
-        int hr = Desktop.GetUIObjectOf(hwnd, 1, &child, typeof(IDropTarget).GUID, 0, out nint p);
-        return ComHelper.TryWrap<IDropTarget>(hr, p);
-    }
+    /// <summary>There are files on the clipboard, or something that a folder turns into files (mail attachments, zip contents).</summary>
+    public static bool CanPaste() =>
+        Native.IsClipboardFormatAvailable(15 /*CF_HDROP*/)
+        || Native.IsClipboardFormatAvailable(Native.RegisterClipboardFormatW("Shell IDList Array"))
+        || Native.IsClipboardFormatAvailable(Native.RegisterClipboardFormatW("FileGroupDescriptorW"));
 
     /// <summary>
     /// Reads the target path and arguments of a .lnk shortcut (via IShellLinkW, without triggering
@@ -385,23 +370,6 @@ internal static unsafe class ShellOps
         }
         catch (IOException ex) { locked = IsInUse(ex); return null; }
         catch (UnauthorizedAccessException) { return null; }
-    }
-
-    /// <summary>Creates a real Windows .lnk file (used by tests).</summary>
-    internal static void CreateShortcutForTest(string lnkPath, string targetPath, string arguments = "", string iconPath = "", int iconIndex = 0)
-    {
-        var link = ComHelper.Create<IShellLinkW>(ShellGuids.CLSID_ShellLink, Native.CLSCTX_INPROC_SERVER);
-        try
-        {
-            fixed (char* pt = targetPath) Native.ThrowIfFailed(link.SetPath(pt));
-            if (arguments.Length > 0)
-                fixed (char* pa = arguments) Native.ThrowIfFailed(link.SetArguments(pa));
-            if (iconPath.Length > 0)
-                fixed (char* pi = iconPath) Native.ThrowIfFailed(link.SetIconLocation(pi, iconIndex));
-            var pf = (IPersistFile)link;
-            fixed (char* pp = lnkPath) Native.ThrowIfFailed(pf.Save(pp, 1));
-        }
-        finally { ComHelper.Dispose(link); }
     }
 
     /// <summary>Parsing names (desktop-absolute) of items in a drag &amp; drop data object.</summary>

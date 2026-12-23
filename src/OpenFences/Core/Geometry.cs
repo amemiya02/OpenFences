@@ -10,8 +10,15 @@ public readonly record struct RectI(int X, int Y, int W, int H)
     [JsonIgnore] public int CenterX => X + W / 2;
     [JsonIgnore] public int CenterY => Y + H / 2;
     public bool Contains(int px, int py) => px >= X && py >= Y && px < Right && py < Bottom;
-    public bool Intersects(in RectI o) => X < o.Right && o.X < Right && Y < o.Bottom && o.Y < Bottom;
+    [JsonIgnore] public bool IsEmpty => W <= 0 || H <= 0;
     public RectI Offset(int dx, int dy) => this with { X = X + dx, Y = Y + dy };
+    public RectI Inflate(int d) => new(X - d, Y - d, W + 2 * d, H + 2 * d);
+    /// <summary>What both cover; no width and height if there is nothing.</summary>
+    public RectI Intersect(RectI o)
+    {
+        var both = FromLTRB(Math.Max(X, o.X), Math.Max(Y, o.Y), Math.Min(Right, o.Right), Math.Min(Bottom, o.Bottom));
+        return both.IsEmpty ? default : both;
+    }
     public static RectI FromLTRB(int l, int t, int r, int b) => new(l, t, r - l, b - t);
 }
 
@@ -82,45 +89,55 @@ public static class Snapper
     }
 }
 
-/// <summary>Icon grid inside a fence. All values in device pixels.</summary>
-public readonly record struct FenceGrid(float CellW, float CellH, float ContentW, int Count)
+/// <summary>
+/// Icon grid inside a fence, in device pixels. The columns share the whole width, so the grid starts and ends
+/// where the title does and nothing jumps when a fence is resized.
+/// </summary>
+public readonly record struct FenceGrid(int MinCellW, int CellH, int Width, int Count)
 {
-    public int Columns => Math.Max(1, (int)(ContentW / CellW));
+    public int Columns => Math.Max(1, Width / MinCellW);
     public int Rows => (Count + Columns - 1) / Columns;
-    /// <summary>Horizontal inset that centres the grid in the content area.</summary>
-    public float OffsetX => MathF.Max(0, (ContentW - Columns * CellW) / 2f);
-    public float ContentHeight => Rows * CellH;
+    public int Height => Rows * CellH;
 
-    public RectF Cell(int index) =>
-        new(OffsetX + index % Columns * CellW, index / Columns * CellH, CellW, CellH);
-
-    /// <summary>Item index under a content-space point, or -1.</summary>
-    public int HitTest(float x, float y)
+    public RectI Cell(int index)
     {
-        if (x < OffsetX || y < 0) return -1;
-        int col = (int)((x - OffsetX) / CellW), row = (int)(y / CellH);
-        if (col >= Columns) return -1;
-        int i = row * Columns + col;
+        int col = index % Columns, x = col * Width / Columns;
+        return new RectI(x, index / Columns * CellH, (col + 1) * Width / Columns - x, CellH);
+    }
+
+    /// <summary>Item index under a point, or -1.</summary>
+    public int HitTest(int x, int y)
+    {
+        if (x < 0 || y < 0 || x >= Width) return -1;
+        int i = y / CellH * Columns + (x * Columns + Columns - 1) / Width;
         return i < Count ? i : -1;
     }
 
-    /// <summary>Insertion slot (0..Count) for a drop at a content-space point.</summary>
-    public int InsertionIndex(float x, float y)
+    /// <summary>Insertion slot (0..Count) for a drop at a point.</summary>
+    public int InsertionIndex(int x, int y)
     {
-        int row = Math.Max(0, (int)(y / CellH));
-        float fx = (x - OffsetX) / CellW;
-        int col = Math.Clamp((int)MathF.Round(fx), 0, Columns);
-        int i = row * Columns + col;
-        return Math.Clamp(i, 0, Count);
+        int col = Math.Clamp((int)MathF.Round(x * Columns / (float)Width), 0, Columns);
+        return Math.Clamp(Math.Max(0, y / CellH) * Columns + col, 0, Count);
     }
 
-    /// <summary>Index reached by arrow-key navigation from <paramref name="from"/>.</summary>
+    /// <summary>The items in the rows between two heights: (first, one past the last).</summary>
+    public (int From, int To) Between(int top, int bottom)
+    {
+        int from = Math.Clamp(top / CellH, 0, Rows) * Columns, to = Math.Clamp((bottom + CellH - 1) / CellH, 0, Rows) * Columns;
+        return (Math.Min(from, Count), Math.Min(to, Count));
+    }
+
+    /// <summary>
+    /// Index reached from <paramref name="from"/> with the arrow and page keys. Above the first and below the
+    /// last row it stays where it is, except that a shorter last row is reached at its end.
+    /// </summary>
     public int Navigate(int from, int dx, int dy)
     {
         if (Count == 0) return -1;
         if (from < 0) return 0;
-        int to = from + dx + dy * Columns;
-        return Math.Clamp(to, 0, Count - 1);
+        if (dy == 0) return Math.Clamp(from + dx, 0, Count - 1);
+        int row = Math.Clamp(from / Columns + dy, 0, Rows - 1);
+        return Math.Min(row * Columns + from % Columns, Count - 1);
     }
 }
 
@@ -168,7 +185,3 @@ public static class IconSlots
     }
 }
 
-public static class Easing
-{
-    public static float OutCubic(float t) { t = Math.Clamp(t, 0f, 1f); float u = 1 - t; return 1 - u * u * u; }
-}

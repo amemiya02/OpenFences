@@ -1,4 +1,3 @@
-using System.Numerics;
 using OpenFences.App;
 using OpenFences.Core;
 using OpenFences.Desktop;
@@ -6,108 +5,85 @@ using OpenFences.Interop;
 using OpenFences.Model;
 using OpenFences.Rendering;
 using OpenFences.Shell;
-using Vortice;
-using Vortice.Direct2D1;
-using Vortice.Mathematics;
-using RectI = OpenFences.Core.RectI;
-using Rect = Vortice.Mathematics.Rect;
 
 namespace OpenFences.Fences;
 
 /// <summary>
-/// One fence: a per-pixel-alpha layered child window of Explorer's desktop view, rendered with
-/// Direct2D into a DIB and presented with UpdateLayeredWindow. Only redraws on change; animations
-/// (scroll, roll-up) run on the manager's frame timer and stop as soon as they settle.
+/// One fence: a per-pixel-alpha layered child window of Explorer's desktop view. Here is what the mouse and
+/// the keyboard do; menus and drag and drop have their own files. It is painted only when something changes;
+/// animations run on the manager's frame timer and stop as soon as they settle.
 /// </summary>
-internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
+internal sealed unsafe partial class FenceWindow : Win32Window
 {
-    private enum Zone { None, Title, RollButton, MenuButton, Content, Edge }
-    private enum DragMode { None, PendingTitle, PendingItem, Moving, Resizing }
+    /// <summary>What the pressed mouse button does. Title and Item: nothing yet, until the mouse has moved a bit.</summary>
+    private enum Dragging { None, Title, Item, Moving, Resizing, Band, Thumb }
 
     private const nuint TimerPeekOpen = 10, TimerPeekClose = 11;
+    private const int PeekOpenMs = 300, PeekCloseMs = 350;
+    /// <summary>More than this many items are only opened after a question.</summary>
+    private const int ManyItems = 15;
 
     private readonly FenceManager _mgr;
-    private readonly LayeredSurface _surface = new();
-    public FenceModel Model { get; }
-
-    /// <summary>Fence body in screen pixels (excludes the shadow margin).</summary>
-    public RectI Body { get; private set; }
+    private readonly FenceView _view = new();
     private float _scroll, _scrollTarget;
-    private float _roll, _rollTarget; // 0 = expanded, 1 = rolled up
-    private bool _peeking, _hoverInside, _focused;
-    private int _hoverItem = -1, _focusItem = -1, _anchorItem = -1;
-    private Zone _hoverZone;
-    private readonly HashSet<string> _selected = new(StringComparer.OrdinalIgnoreCase);
+    private float _roll, _rollTarget; // 0 = open, 1 = rolled up
+    private bool _peeking, _menuOpen;
 
-    private DragMode _drag;
-    private POINT _dragStartScreen;
-    private RectI _dragStartBody;
-    private Edge _resizeEdges;
-    private int _pressedItem = -1;
-
-    // OLE drop state
-    private int _dropIndex = -1;
-    private DropKind _dropKind;
-    private List<string> _dropNames = [];
-    private DesktopDropForwarder? _portalDrop;
-    private enum DropKind { None, Internal, Desktop, External, Portal }
+    private Dragging _drag;
+    private POINT _dragFrom;
+    private RectI _dragBody;
+    private Edge _dragEdges;
+    private int _dragScroll, _pressedItem = -1;
+    /// <summary>Of the selection rectangle: the corner under the mouse.</summary>
+    private POINT _bandTo;
 
     private readonly TypeAhead _typeAhead = new();
-    private IReadOnlyList<DesktopItem> _shown = []; // what the item indices above refer to
+    private WheelSteps _transparencyWheel;
     private string? _selectWhenShown;
     private (Theme Base, string? Color, Theme Mixed)? _theme;
 
-    public FenceWindow(FenceManager mgr, FenceModel model, RectI body)
+    public FenceModel Model { get; }
+    /// <summary>In screen pixels, without the shadow, as if it were open.</summary>
+    public RectI Body { get; private set; }
+    /// <summary>Of the monitor it is on.</summary>
+    public uint Dpi { get; private set; }
+    public FenceMetrics Metrics => _view.Metrics;
+    public RectI VisibleRect => Body with { H = ShownHeight };
+
+    private int ShownHeight => Metrics.Title + (int)MathF.Round((Body.H - Metrics.Title) * (1 - _roll));
+    private bool IsRolledUp => _rollTarget >= 1;
+    private FolderPortal? Portal => _mgr.Portals.Of(Model);
+    private Selection Selection => _view.Selection;
+    private IReadOnlyList<DesktopItem> Items => _view.Items;
+
+    public FenceWindow(FenceManager mgr, FenceModel model, RectI body, uint dpi)
     {
-        _mgr = mgr;
-        Model = model;
-        Body = body;
+        (_mgr, Model, Body, Dpi) = (mgr, model, body, dpi);
         _roll = _rollTarget = model.RolledUp ? 1 : 0;
+        TakeItems();
+        Measure();
         CreateWindow();
     }
 
-    // ---- metrics (device pixels) --------------------------------------------------------
-
-    private float S => Model.Dpi / 96f;
-    private int Margin => (int)MathF.Round(6 * S);
-    private float TitleH => MathF.Round(32 * S);
-    private float Radius => 8 * S;
-    private float Pad => 6 * S;
-    public int IconPx => (int)MathF.Round((Model.IconSize > 0 ? Model.IconSize : _mgr.DesktopIconSize) * S);
-    private float LabelPx => 12 * S;
-    private float CellW => MathF.Max(IconPx + 30 * S, 78 * S);
-    private float CellH => IconPx + 10 * S + LabelPx * 2.7f + 6 * S;
-    private float ContentTop => TitleH;
-    private float ViewH => MathF.Max(0, Body.H - TitleH - Pad);
-    private float CurrentH => TitleH + (Body.H - TitleH) * (1 - _roll);
-
-    private IReadOnlyList<DesktopItem> Items => _mgr.ItemsOf(Model);
-    private FolderPortal? Portal => _mgr.PortalOf(Model);
-    private FenceGrid Grid => new(CellW, CellH, Body.W - 2 * Pad, Items.Count);
-    private float MaxScroll => MathF.Max(0, Grid.ContentHeight - ViewH);
-
-    public RectI VisibleRect => Body with { H = (int)CurrentH };
-
-    /// <summary>Items actually drawn in the last frame (after culling) — for --bench.</summary>
-    public int LastDrawnItems { get; private set; }
-    public bool IsRolledUp => _rollTarget >= 1;
-
-    // ---- window lifetime ----------------------------------------------------------------
+    // ---- window -----------------------------------------------------------------------------
 
     private void CreateWindow()
     {
-        var parent = _mgr.Desktop.DefView;
+        var parent = _mgr.Explorer.DefView;
         uint style = parent != 0 ? Native.WS_CHILD | Native.WS_CLIPSIBLINGS : Native.WS_POPUP;
         // NOPARENTNOTIFY: creating/destroying a child must never SendMessage into Explorer
         // (a hung Explorer would otherwise hang us, including during shutdown).
         uint ex = Native.WS_EX_LAYERED | 0x4 /*WS_EX_NOPARENTNOTIFY*/ | (parent != 0 ? 0 : Native.WS_EX_TOOLWINDOW);
-        var pos = _mgr.ToParent(new POINT(Body.X - Margin, Body.Y - Margin));
-        Create(ex, style, pos.X, pos.Y, Body.W + 2 * Margin, (int)CurrentH + 2 * Margin, parent, "OpenFences fence");
+        var pos = _mgr.ToParent(new POINT(Body.X - Metrics.Shadow, Body.Y - Metrics.Shadow));
+        Create(ex, style, pos.X, pos.Y, Body.W + 2 * Metrics.Shadow, ShownHeight + 2 * Metrics.Shadow, parent, "OpenFences fence");
         DropTarget.Register(Hwnd, this, _mgr.DropHelper);
         Render();
-        Native.SetWindowPos(Hwnd, Native.HWND_TOP, 0, 0, 0, 0,
-            Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
+        Raise(Native.SWP_SHOWWINDOW);
     }
+
+    /// <summary>In front of the other fences: it is being opened or moved over them.</summary>
+    private void Raise(uint more = 0) =>
+        Native.SetWindowPos(Hwnd, Native.HWND_TOP, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | more);
 
     /// <summary>Recreates the HWND (Explorer restarted, so our parent vanished).</summary>
     public void Reattach()
@@ -116,1005 +92,529 @@ internal sealed unsafe class FenceWindow : Win32Window, IDropHandler
         CreateWindow();
     }
 
+    protected override void OnWindowDestroyed() => _mgr.OnFenceWindowLost(this);
+
     public override void Dispose()
     {
         if (Hwnd != 0) Native.RevokeDragDrop(Hwnd);
         base.Dispose();
-        _surface.Dispose();
     }
 
-    public void SetBody(RectI body, bool persist)
+    public void SetPlace(RectI body, uint dpi)
     {
-        Body = body;
-        UpdatePlacement();
-        if (persist)
-        {
-            _mgr.CapturePlacement(this);
-            _mgr.ScheduleSave();
-        }
+        (Body, Dpi) = (body, dpi);
+        Measure();
+        MoveWindow();
     }
 
-    private void UpdatePlacement()
+    /// <summary>To where <see cref="Body"/> is, as high as it is shown.</summary>
+    private void MoveWindow()
     {
         if (Hwnd == 0) return;
-        var pos = _mgr.ToParent(new POINT(Body.X - Margin, Body.Y - Margin));
-        Native.SetWindowPos(Hwnd, 0, pos.X, pos.Y, Body.W + 2 * Margin, (int)CurrentH + 2 * Margin,
+        var pos = _mgr.ToParent(new POINT(Body.X - Metrics.Shadow, Body.Y - Metrics.Shadow));
+        Native.SetWindowPos(Hwnd, 0, pos.X, pos.Y, Body.W + 2 * Metrics.Shadow, ShownHeight + 2 * Metrics.Shadow,
             Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_NOREDRAW);
         Render();
     }
 
-    // ---- animation ----------------------------------------------------------------------
+    // ---- content ----------------------------------------------------------------------------
 
-    /// <summary>Advances animations; returns true while still animating.</summary>
-    public bool Tick(float dt)
+    private void Measure()
     {
-        bool anim = false;
-        float k = 1 - MathF.Exp(-dt * 18f); // critically-damped-ish exponential approach
-        if (MathF.Abs(_scrollTarget - _scroll) > 0.5f) { _scroll += (_scrollTarget - _scroll) * k; anim = true; }
-        else _scroll = _scrollTarget;
-
-        float prevRoll = _roll;
-        if (MathF.Abs(_rollTarget - _roll) > 0.002f) { _roll += (_rollTarget - _roll) * k; anim = true; }
-        else _roll = _rollTarget;
-
-        if (_roll != prevRoll) UpdatePlacement();
-        else Render();
-        return anim;
+        int icon = Model.IconSize > 0 ? Model.IconSize : _mgr.DesktopIconSize;
+        _view.Metrics = new FenceMetrics(Dpi, (int)MathF.Round(icon * Dpi / 96f), Body.W, Body.H, Items.Count);
+        _scrollTarget = Math.Clamp(_scrollTarget, 0, Metrics.MaxScroll);
+        _scroll = Math.Clamp(_scroll, 0, Metrics.MaxScroll);
     }
 
-    private void Animate() => _mgr.StartAnimating(this);
-
-    public void ToggleRollUp()
+    private void TakeItems()
     {
-        _peeking = false;
-        Model.RolledUp = !Model.RolledUp;
-        _rollTarget = Model.RolledUp ? 1 : 0;
-        _mgr.ScheduleSave();
-        Animate();
+        var items = _mgr.ItemsOf(Model);
+        if (ReferenceEquals(items, Items)) return;
+        string? pressed = _pressedItem >= 0 && _pressedItem < Items.Count ? Items[_pressedItem].ParsingName : null;
+        var names = items.Select(i => i.ParsingName).ToList();
+        _view.Items = items;
+        Selection.Show(names);
+        _pressedItem = pressed is null ? -1 : Selection.IndexOf(names, pressed);
+        if (_view.Hover.Item >= items.Count) _view.Hover = default;
+        if (_selectWhenShown is { } name && Selection.IndexOf(names, name) is >= 0 and var at) { Selection.Only(at); _selectWhenShown = null; }
     }
 
-    private void Peek(bool open)
+    /// <summary>It may have other items now, or in another order.</summary>
+    public void OnItemsChanged()
     {
-        if (!Model.RolledUp) return;
-        _peeking = open;
-        _rollTarget = open ? 0 : 1;
-        Animate();
+        TakeItems();
+        Measure(); // Explorer's icon size counts too
+        Render();
     }
 
-    // ---- rendering ----------------------------------------------------------------------
+    /// <summary>Its transparency, colour or icon size changed.</summary>
+    public void OnLookChanged()
+    {
+        Measure();
+        Render();
+    }
+
+    /// <summary>What stands where no items are.</summary>
+    private FenceMessage? Message()
+    {
+        if (Items.Count > 0) return null;
+        const string folder = "\uE8B7", plus = "\uE710", collect = "\uE8F1", missing = "\uE783";
+        if (!Model.IsPortal)
+            return _view.DropTarget ? new FenceMessage(plus, L.T("Drop to add"))
+                : Model.Items.Count > 0 && !_mgr.ItemsKnown ? null
+                : Model.Rule.IsActive ? new FenceMessage(collect, L.T("New desktop items that match are collected here"))
+                : new FenceMessage(plus, L.T("Drag desktop icons here"));
+        return Portal?.State switch
+        {
+            PortalState.Ready => new FenceMessage(folder, _view.DropTarget ? L.T("Drop to add") : L.T("This folder is empty")),
+            PortalState.Unavailable => new FenceMessage(missing, L.T("Folder not available"), Model.FolderPath, L.T("Change folder…")),
+            PortalState.NotAllowed => new FenceMessage(missing, L.T("This folder can't be shown"), Model.FolderPath, L.T("Change folder…")),
+            _ => new FenceMessage(folder, L.T("Loading…")),
+        };
+    }
 
     public void Render()
     {
         if (Hwnd == 0) return;
-        long t0 = System.Diagnostics.Stopwatch.GetTimestamp(), alloc0 = GC.GetAllocatedBytesForCurrentThread();
-        var r = _mgr.Renderer;
-        if (_theme is not { } t || t.Base != r.Theme || t.Color != Model.Tint) _theme = t = (r.Theme, Model.Tint, r.Theme.WithTint(Model.Tint));
-        var theme = t.Mixed;
-        int m = Margin;
-        int w = Body.W + 2 * m, h = (int)MathF.Ceiling(CurrentH) + 2 * m;
-        _surface.EnsureSize(w, h);
-
-        var rt = r.Target;
-        rt.BindDC(_surface.Dc, new RawRect(0, 0, w, h));
-        rt.BeginDraw();
-        rt.Transform = Matrix3x2.Identity;
-        rt.Clear(new Color4(0, 0, 0, 0));
-
-        var body = new RawRectF(m, m, m + Body.W, m + CurrentH);
-        float rad = Radius;
-
-        float a = BackgroundOpacity;
-
-        // Soft shadow: a few concentric strokes (cheap, no effects pipeline needed).
-        for (int i = 1; i <= m; i++)
-        {
-            float fade = 1 - (i - 1) / (float)m;
-            var c = theme.Shadow.WithAlpha(theme.Shadow.A * fade * fade * 0.5f * a);
-            rt.DrawRoundedRectangle(Rounded(Inflate(body, i - 0.5f), rad + i), r.Brush(c), 1f);
-        }
-
-        // Acrylic: blurred wallpaper (screen-aligned) + tint + noise + hairline stroke, all scaled by
-        // the fence's transparency. Even at 100 % a faint residue (alpha ≥ 2 %) remains so the
-        // layered window keeps receiving clicks over its whole body.
-        var bodyRR = Rounded(body, rad);
-        var wall = r.WallpaperBrush(Body.X - m, Body.Y - m);
-        if (wall is not null) { wall.Opacity = a; rt.FillRoundedRectangle(ref bodyRR, wall); }
-        else rt.FillRoundedRectangle(ref bodyRR, r.Brush(theme.Tint.WithAlpha(a)));
-        rt.FillRoundedRectangle(ref bodyRR, r.Brush(theme.Tint.WithAlpha(theme.TintOpacity * a)));
-        var noise = r.NoiseBrush();
-        noise.Opacity = a;
-        rt.FillRoundedRectangle(ref bodyRR, noise);
-        var focusStroke = _dropIndex >= 0 ? theme.Accent : theme.Stroke.WithAlpha(theme.Stroke.A * MathF.Max(a, 0.5f));
-        rt.DrawRoundedRectangle(Rounded(Inflate(body, -0.5f), rad - 0.5f), r.Brush(focusStroke), _dropIndex >= 0 ? 2f : 1f);
-
-        DrawTitle(rt, r, theme, body);
-        if (CurrentH > TitleH + 1) DrawContent(rt, r, theme, body);
-
-        long tDraw = System.Diagnostics.Stopwatch.GetTimestamp();
-        var hr = rt.EndDraw();
-        long tRaster = System.Diagnostics.Stopwatch.GetTimestamp();
-        if (hr.Failure)
-        {
-            r.ResetDevice();
-            _mgr.InvalidateAll();
-            return;
-        }
-        _surface.Present(Hwnd);
-        _mgr.Perf?.Record(t0, tDraw, tRaster, System.Diagnostics.Stopwatch.GetTimestamp(), alloc0);
-        if (s_dumpDir is not null) _surface.Dump(Path.Combine(s_dumpDir, $"fence-{Model.Id:N}.bgra"));
+        var theme = _mgr.Renderer.Theme;
+        if (_theme is not { } t || t.Base != theme || t.Color != Model.Tint) _theme = t = (theme, Model.Tint, theme.WithTint(Model.Tint));
+        float resting = 1 - FenceModel.ClampTransparency(Model.Transparency) / 100f;
+        // A very transparent fence shows itself a little under the mouse, so that its edges can be found.
+        bool reveal = _view.Hovered || _view.DropTarget || _drag is Dragging.Moving or Dragging.Resizing;
+        (_view.Body, _view.ShownHeight, _view.Scroll) = (Body, ShownHeight, (int)MathF.Round(_scroll));
+        (_view.Title, _view.IsPortal, _view.RolledUp) = (Model.Title, Model.IsPortal, Model.RolledUp);
+        (_view.Theme, _view.Opacity, _view.RestingOpacity) = (t.Mixed, reveal ? MathF.Max(resting, 0.35f) : resting, resting);
+        _view.Message = Message();
+        _mgr.Paint(_view, this);
     }
 
-    private static readonly string? s_dumpDir = AppPaths.NonEmpty("OPENFENCES_DUMP");
+    // ---- animation ----------------------------------------------------------------------------
 
-    /// <summary>
-    /// Background opacity from the fence's transparency. Hovering a very transparent fence reveals it
-    /// a little so its edges can be found.
-    /// </summary>
-    private float BackgroundOpacity
+    /// <summary>Advances animations; returns true while still animating.</summary>
+    public bool Tick(float seconds)
     {
-        get
-        {
-            float a = Math.Max(0.02f, 1f - FenceModel.ClampTransparency(Model.Transparency) / 100f);
-            return _hoverInside || _dropIndex >= 0 || _drag is DragMode.Moving or DragMode.Resizing ? MathF.Max(a, 0.35f) : a;
-        }
+        float k = 1 - MathF.Exp(-seconds * 18f), rolled = _roll;
+        static float Approach(float from, float to, float k, float near) => MathF.Abs(to - from) > near ? from + (to - from) * k : to;
+        if (_drag == Dragging.Band) _scrollTarget = Math.Clamp(_scrollTarget + BandBeyond * seconds * 10, 0, Metrics.MaxScroll);
+        _scroll = Approach(_scroll, _scrollTarget, k, 0.5f);
+        _roll = Approach(_roll, _rollTarget, k, 0.002f);
+        if (_drag == Dragging.Band) SelectInBand();
+        if (_roll != rolled) MoveWindow(); else Render();
+        bool goesOn = _drag == Dragging.Band && (BandBeyond < 0 ? _scroll > 0 : BandBeyond > 0 && _scroll < Metrics.MaxScroll);
+        return goesOn || _scroll != _scrollTarget || _roll != _rollTarget;
     }
 
-    /// <summary>Over a mostly transparent fence, text uses the desktop's own style (white + shadow).</summary>
-    private bool DesktopStyleText => BackgroundOpacity < 0.5f;
-
-    private Color4 TextColor(Theme theme) => DesktopStyleText ? new Color4(1, 1, 1, 1) : theme.Text;
-
-    private void DrawTextStyled(ID2D1RenderTarget rt, Renderer r, string text, Vortice.DirectWrite.IDWriteTextFormat fmt, Rect rect, Color4 color)
+    private void ToggleRollUp()
     {
-        if (DesktopStyleText)
-        {
-            float o = MathF.Max(1f, S);
-            rt.DrawText(text, fmt, new Rect(rect.X + o, rect.Y + o, rect.Width, rect.Height), r.Brush(new Color4(0, 0, 0, 0.7f)));
-        }
-        rt.DrawText(text, fmt, rect, r.Brush(color));
+        _peeking = false;
+        Model.RolledUp = !Model.RolledUp;
+        if (!Model.RolledUp) Raise();
+        _rollTarget = Model.RolledUp ? 1 : 0;
+        _mgr.ScheduleSave();
+        _mgr.Animate(this);
     }
 
-    public void SetTransparency(int percent)
+    /// <summary>Opens a rolled-up fence while the mouse is there.</summary>
+    private void Peek(bool open)
     {
-        int v = FenceModel.ClampTransparency(percent);
-        if (v == Model.Transparency) return;
+        if (!Model.RolledUp) return;
+        _peeking = open;
+        if (open) Raise();
+        _rollTarget = open ? 0 : 1;
+        _mgr.Animate(this);
+    }
+
+    private void ClosePeekSoon()
+    {
+        if (_peeking) Native.SetTimer(Hwnd, TimerPeekClose, PeekCloseMs, 0);
+    }
+
+    private void ScrollBy(float pixels)
+    {
+        if (IsRolledUp) return;
+        _scrollTarget = Math.Clamp(_scrollTarget + pixels, 0, Metrics.MaxScroll);
+        _mgr.Animate(this);
+    }
+
+    private void SetTransparency(int percent)
+    {
+        if (FenceModel.ClampTransparency(percent) is var v && v == Model.Transparency) return;
         Model.Transparency = v;
         _mgr.ScheduleSave();
         Render();
     }
 
-    private void DrawTitle(ID2D1RenderTarget rt, Renderer r, Theme theme, RawRectF body)
-    {
-        float s = S;
-        bool showButtons = _hoverInside || _focused;
-        float btn = 28 * s;
-        float right = body.Right - 4 * s - (showButtons ? 2 * btn : 0);
-        float left = body.Left + 12 * s;
-        if (Model.IsPortal)
-        {
-            DrawTextStyled(rt, r, "\uE8B7" /*folder*/, r.Format(TextKind.Glyph, 12 * s), new Rect(left - 1 * s, body.Top, 15 * s, TitleH), TextColor(theme));
-            left += 20 * s;
-        }
-        var titleRect = new Rect(left, body.Top, MathF.Max(0, right - left), TitleH);
-        DrawTextStyled(rt, r, Model.Title, r.Format(TextKind.Title, 13 * s), titleRect, TextColor(theme));
-
-        if (showButtons)
-        {
-            DrawGlyphButton(rt, r, theme, new RawRectF(body.Right - 4 * s - 2 * btn, body.Top + 2 * s, body.Right - 4 * s - btn, body.Top + TitleH - 2 * s),
-                IsRolledUp ? "" : "", _hoverZone == Zone.RollButton);
-            DrawGlyphButton(rt, r, theme, new RawRectF(body.Right - 4 * s - btn, body.Top + 2 * s, body.Right - 4 * s, body.Top + TitleH - 2 * s),
-                "", _hoverZone == Zone.MenuButton);
-        }
-
-        if (CurrentH > TitleH + 1)
-            rt.DrawLine(new Vector2(body.Left + 10 * s, body.Top + TitleH - 0.5f), new Vector2(body.Right - 10 * s, body.Top + TitleH - 0.5f),
-                r.Brush(theme.Stroke), 1f);
-    }
-
-    private void DrawGlyphButton(ID2D1RenderTarget rt, Renderer r, Theme theme, RawRectF rc, string glyph, bool hover)
-    {
-        if (hover)
-        {
-            var rr = Rounded(rc, 4 * S);
-            rt.FillRoundedRectangle(ref rr, r.Brush(theme.Hover));
-        }
-        rt.DrawText(glyph, r.Format(TextKind.Glyph, 11 * S), new Rect(rc.Left, rc.Top, rc.Right - rc.Left, rc.Bottom - rc.Top), r.Brush(theme.TextSecondary));
-    }
-
-    private void DrawContent(ID2D1RenderTarget rt, Renderer r, Theme theme, RawRectF body)
-    {
-        float s = S;
-        var clip = new RawRectF(body.Left + 1, body.Top + TitleH, body.Right - 1, body.Bottom - 1);
-        rt.PushAxisAlignedClip(clip, AntialiasMode.PerPrimitive);
-
-        var items = Items;
-        var portal = Portal;
-        var grid = Grid;
-        float ox = body.Left + Pad, oy = body.Top + ContentTop + Pad * 0.5f - _scroll;
-        int icon = IconPx, drawn = 0;
-
-        if (items.Count == 0 && (Model.IsPortal || Model.Items.Count == 0 || _mgr.ItemsKnown))
-        {
-            float th = 18 * s, ty = clip.Top + MathF.Max(8 * s, (clip.Bottom - clip.Top - th) / 2);
-            DrawTextStyled(rt, r, _dropIndex >= 0 ? L.T("Drop to add") : Model.IsPortal ? EmptyPortalText(portal) : L.T("Drag desktop icons here"),
-                r.Format(TextKind.Label, 12 * s), new Rect(clip.Left, ty, clip.Right - clip.Left, th),
-                DesktopStyleText ? new Color4(1, 1, 1, 0.85f) : theme.TextSecondary);
-        }
-
-        portal?.IconUse.NextFrame();
-        for (int i = 0; i < items.Count; i++)
-        {
-            var cell = grid.Cell(i);
-            float cx = ox + cell.X, cy = oy + cell.Y;
-            if (cy + cell.H < clip.Top || cy > clip.Bottom) continue; // culled
-
-            var item = items[i];
-            drawn++;
-            bool sel = _selected.Contains(item.ParsingName);
-            if (sel || i == _hoverItem)
-            {
-                var hl = Rounded(new RawRectF(cx + 2 * s, cy + 2 * s, cx + cell.W - 2 * s, cy + cell.H - 2 * s), 4 * s);
-                rt.FillRoundedRectangle(ref hl, r.Brush(sel ? (_focused ? theme.Selected : theme.Selected.WithAlpha(theme.Selected.A * 0.6f)) : theme.Hover));
-                if (i == _focusItem && _focused)
-                    rt.DrawRoundedRectangle(hl, r.Brush(theme.Accent.WithAlpha(0.8f)), 1f);
-            }
-
-            var bmp = _mgr.Icon(item, icon, portal);
-            float ix = cx + (cell.W - icon) / 2f, iy = cy + 6 * s;
-            if (bmp is not null)
-            {
-                var sz = bmp.PixelSize;
-                float scale = MathF.Min(icon / (float)sz.Width, icon / (float)sz.Height);
-                float dw = sz.Width * scale, dh = sz.Height * scale;
-                var dst = new RawRectF(ix + (icon - dw) / 2, iy + (icon - dh), ix + (icon + dw) / 2, iy + icon);
-                rt.DrawBitmap(bmp, dst, 1f, BitmapInterpolationMode.Linear, null);
-            }
-
-            var labelRect = new Rect(cx + 3 * s, iy + icon + 4 * s, cell.W - 6 * s, LabelPx * 2.7f);
-            DrawTextStyled(rt, r, item.DisplayName, r.Format(TextKind.Label, LabelPx), labelRect, TextColor(theme));
-        }
-
-        LastDrawnItems = drawn;
-
-        if (_dropIndex >= 0 && items.Count > 0 && !Model.IsPortal) // a portal is always sorted: no insertion point
-        {
-            var c = grid.Cell(Math.Min(_dropIndex, items.Count - 1));
-            float x = ox + (_dropIndex >= items.Count ? c.Right : c.X), y = oy + c.Y;
-            if (_dropIndex >= items.Count && _dropIndex % grid.Columns == 0)
-            {
-                var nc = grid.Cell(_dropIndex - 1);
-                x = ox + nc.Right; y = oy + nc.Y;
-            }
-            rt.DrawLine(new Vector2(x, y + 6 * s), new Vector2(x, y + c.H - 6 * s), r.Brush(theme.Accent), 2.5f * s);
-        }
-
-        rt.PopAxisAlignedClip();
-
-        // Overlay scrollbar (only while hovering and when needed).
-        if (_hoverInside && MaxScroll > 0)
-        {
-            float trackH = clip.Bottom - clip.Top - 8 * s;
-            float thumbH = MathF.Max(24 * s, trackH * ViewH / grid.ContentHeight);
-            float thumbY = clip.Top + 4 * s + (trackH - thumbH) * (_scroll / MaxScroll);
-            var sb = Rounded(new RawRectF(clip.Right - 5 * s, thumbY, clip.Right - 2 * s, thumbY + thumbH), 1.5f * s);
-            rt.FillRoundedRectangle(ref sb, r.Brush(theme.TextSecondary.WithAlpha(0.45f)));
-        }
-    }
-
-    private static string EmptyPortalText(FolderPortal? portal) => portal?.State switch
-    {
-        PortalState.Ready => L.T("This folder is empty"),
-        PortalState.Unavailable => L.T("Folder not available"),
-        PortalState.NotAllowed => L.T("This folder can't be shown"),
-        _ => L.T("Loading…"),
-    };
-
-    private static RawRectF Inflate(RawRectF r, float d) => new(r.Left - d, r.Top - d, r.Right + d, r.Bottom + d);
-    private static RoundedRectangle Rounded(RawRectF r, float rad) =>
-        new(new System.Drawing.RectangleF(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top), rad, rad);
-
-    // ---- hit testing -------------------------------------------------------------------
-
-    /// <summary>Client point → body-relative point.</summary>
-    private Vector2 BodyPoint(nint lParam)
-    {
-        var p = Native.PointFromLParam(lParam);
-        return new Vector2(p.X - Margin, p.Y - Margin);
-    }
-
-    private (Zone zone, Edge edges, int item) Hit(Vector2 p)
-    {
-        float s = S, band = 5 * s;
-        float h = CurrentH;
-        if (p.X < 0 || p.Y < 0 || p.X >= Body.W || p.Y >= h) return (Zone.None, Edge.None, -1);
-
-        var edges = Edge.None;
-        if (p.X < band) edges |= Edge.Left;
-        if (p.X >= Body.W - band) edges |= Edge.Right;
-        if (!IsRolledUp)
-        {
-            if (p.Y < band * 0.6f) edges |= Edge.Top;
-            if (p.Y >= h - band) edges |= Edge.Bottom;
-        }
-        if (edges != Edge.None) return (Zone.Edge, edges, -1);
-
-        if (p.Y < TitleH)
-        {
-            float btn = 28 * s;
-            if (_hoverInside || _focused)
-            {
-                if (p.X >= Body.W - 4 * s - btn) return (Zone.MenuButton, Edge.None, -1);
-                if (p.X >= Body.W - 4 * s - 2 * btn) return (Zone.RollButton, Edge.None, -1);
-            }
-            return (Zone.Title, Edge.None, -1);
-        }
-
-        int idx = Grid.HitTest(p.X - Pad, p.Y - ContentTop - Pad * 0.5f + _scroll);
-        return (Zone.Content, Edge.None, idx);
-    }
-
-    private static nint CursorFor(Zone z, Edge e) => Native.LoadCursorW(0, z switch
-    {
-        Zone.Edge when e is Edge.Left or Edge.Right => Native.IDC_SIZEWE,
-        Zone.Edge when e is Edge.Top or Edge.Bottom => Native.IDC_SIZENS,
-        Zone.Edge when e is (Edge.Left | Edge.Top) or (Edge.Right | Edge.Bottom) => Native.IDC_SIZENWSE,
-        Zone.Edge => Native.IDC_SIZENESW,
-        _ => Native.IDC_ARROW,
-    });
-
-    // ---- message handling ---------------------------------------------------------------
+    // ---- messages -----------------------------------------------------------------------------
 
     protected override nint OnMessage(uint msg, nint w, nint l, out bool handled)
     {
         handled = true;
         switch (msg)
         {
-            case Native.WM_MOUSEACTIVATE:
-                return 3; // MA_NOACTIVATE: never pull Explorer's desktop window forward
+            case Native.WM_MOUSEACTIVATE: return 3; // MA_NOACTIVATE: never pull Explorer's desktop window forward
             case Native.WM_SETCURSOR:
-            {
-                Native.GetCursorPos(out var sp);
-                var (z, e, _) = Hit(new Vector2(sp.X - Body.X, sp.Y - Body.Y));
-                Native.SetCursor(CursorFor(_drag == DragMode.Resizing ? Zone.Edge : z, _drag == DragMode.Resizing ? _resizeEdges : e));
+                Native.GetCursorPos(out var at);
+                Native.SetCursor(CursorFor(_drag == Dragging.Resizing ? _dragEdges : HitScreen(at).Edges));
                 return 1;
-            }
-            case Native.WM_MOUSEMOVE: OnMouseMove(w, l); return 0;
-            case Native.WM_LBUTTONDOWN: OnLeftDown(w, l); return 0;
+            case Native.WM_MOUSEMOVE: OnMouseMove((int)w, l); return 0;
+            case Native.WM_LBUTTONDOWN: OnLeftDown((int)w, l); return 0;
             case Native.WM_LBUTTONUP: OnLeftUp(l); return 0;
             case Native.WM_LBUTTONDBLCLK: OnDoubleClick(l); return 0;
             case Native.WM_RBUTTONUP: OnRightUp(l); return 0;
             case Native.WM_MOUSEWHEEL:
-                if (((int)w & Native.MK_CONTROL) != 0)
-                    SetTransparency(Model.Transparency - Native.HiWord(w) / 120 * 5); // Ctrl+wheel: up = more opaque
-                else
-                    ScrollBy(-Native.HiWord(w) / 120f * CellH * 0.75f);
+                if (((int)w & Native.MK_CONTROL) != 0) SetTransparency(Model.Transparency - _transparencyWheel.Add(Native.HiWord(w)) * 5); // up = more opaque
+                else ScrollBy(-Native.HiWord(w) / 120f * Metrics.Grid.CellH * 0.75f);
                 return 0;
             case Native.WM_MOUSELEAVE:
-                _hoverInside = false; _hoverItem = -1; _hoverZone = Zone.None;
+                (_view.Hovered, _view.Hover) = (false, default);
                 Native.KillTimer(Hwnd, TimerPeekOpen);
-                if (_peeking && _drag == DragMode.None) Native.SetTimer(Hwnd, TimerPeekClose, 350, 0);
+                ClosePeekSoon();
                 Render();
                 return 0;
             case Native.WM_TIMER:
                 Native.KillTimer(Hwnd, (nuint)w);
-                if ((nuint)w == TimerPeekOpen && _hoverInside) Peek(true);
-                else if ((nuint)w == TimerPeekClose && !_hoverInside && _dropKind == DropKind.None) Peek(false);
+                if ((nuint)w == TimerPeekOpen && _view.Hovered) Peek(true);
+                else if ((nuint)w != TimerPeekClose || _view.Hovered || !_peeking) return 0;
+                else if (_view.DropTarget || _menuOpen || _drag != Dragging.None || InlineEditor.Active is not null) ClosePeekSoon(); // still in use
+                else Peek(false);
                 return 0;
-            case Native.WM_CAPTURECHANGED:
-                if (_drag is DragMode.Moving or DragMode.Resizing) EndDrag();
-                _drag = DragMode.None;
-                return 0;
-            case Native.WM_SETFOCUS: _focused = true; Render(); return 0;
-            case Native.WM_KILLFOCUS: _focused = false; Render(); return 0;
+            case Native.WM_CAPTURECHANGED: EndDrag(); return 0;
+            case Native.WM_SETFOCUS: _view.Focused = true; Render(); return 0;
+            case Native.WM_KILLFOCUS: _view.Focused = _view.ShowFocus = false; Render(); return 0;
             case Native.WM_GETDLGCODE: return 0x0004 | 0x0001; // DLGC_WANTALLKEYS | DLGC_WANTARROWS
-            case Native.WM_KEYDOWN: OnKeyDown((int)w); return 0;
+            case Native.WM_KEYDOWN: OnKeyDown((int)w, IsRepeat(l)); return 0;
+            case Native.WM_SYSKEYDOWN when (int)w == Native.VK_F10 && Native.KeyDown(Native.VK_SHIFT): ShowMenuByKey(); return 0;
+            case Native.WM_SYSKEYDOWN when (int)w == Native.VK_RETURN: if (!IsRepeat(l)) InvokeOnSelection("properties"); return 0;
             case Native.WM_CHAR: OnChar((char)w); return 0;
-            case Native.WM_INITMENUPOPUP:
-            case Native.WM_DRAWITEM:
-            case Native.WM_MEASUREITEM:
-            case Native.WM_MENUCHAR:
+            case Native.WM_INITMENUPOPUP or Native.WM_DRAWITEM or Native.WM_MEASUREITEM or Native.WM_MENUCHAR:
                 return ShellMenuHost.Forward(msg, w, l, out handled);
         }
         handled = false;
         return 0;
     }
 
-    protected override void OnWindowDestroyed() => _mgr.OnFenceWindowLost(this);
+    // ---- mouse --------------------------------------------------------------------------------
 
-    private void TrackLeave()
+    private FenceHit HitScreen(POINT p) => Metrics.Hit(p.X - Body.X, p.Y - Body.Y, ShownHeight, !IsRolledUp, _view.ShowsButtons,
+        (int)MathF.Round(_scroll), IsRolledUp ? default : _mgr.Painter.ActionOf(_view));
+
+    private POINT ToScreen(nint lParam)
     {
-        if (_hoverInside) return;
-        _hoverInside = true;
-        var tme = new TRACKMOUSEEVENT { cbSize = (uint)sizeof(TRACKMOUSEEVENT), dwFlags = Native.TME_LEAVE, hwndTrack = Hwnd };
-        Native.TrackMouseEvent(ref tme);
-        Native.KillTimer(Hwnd, TimerPeekClose);
-        if (Model.RolledUp && !_peeking && _mgr.Document.HoverPeek) Native.SetTimer(Hwnd, TimerPeekOpen, 300, 0);
+        var p = Native.PointFromLParam(lParam);
+        return new POINT(p.X - Metrics.Shadow + Body.X, p.Y - Metrics.Shadow + Body.Y);
     }
 
-    private void OnMouseMove(nint w, nint l)
+    private FenceHit HitClient(nint lParam) => HitScreen(ToScreen(lParam));
+
+    private static nint CursorFor(Edge e) => Native.LoadCursorW(0, e switch
     {
-        TrackLeave();
-        var p = BodyPoint(l);
-        Native.GetCursorPos(out var sp);
+        Edge.None => Native.IDC_ARROW,
+        Edge.Left or Edge.Right => Native.IDC_SIZEWE,
+        Edge.Top or Edge.Bottom => Native.IDC_SIZENS,
+        (Edge.Left | Edge.Top) or (Edge.Right | Edge.Bottom) => Native.IDC_SIZENWSE,
+        _ => Native.IDC_SIZENESW,
+    });
 
-        switch (_drag)
+    private void OnMouseMove(int keys, nint l)
+    {
+        if ((keys & Native.MK_LBUTTON) == 0) EndDrag(); // it came up over a dialog, e.g. about the name that the click has ended
+        if (!_view.Hovered)
         {
-            case DragMode.PendingTitle or DragMode.PendingItem when PastDragThreshold(sp):
-                if (_drag == DragMode.PendingTitle) { _drag = DragMode.Moving; Native.SetCapture(Hwnd); }
-                else { _drag = DragMode.None; StartItemDrag(); return; }
-                break;
-            case DragMode.Moving:
-            {
-                var moved = _dragStartBody.Offset(sp.X - _dragStartScreen.X, sp.Y - _dragStartScreen.Y);
-                if (!Native.KeyDown(Native.VK_MENU)) moved = Snapper.SnapMove(moved with { H = (int)CurrentH }, _mgr.WorkAreas, _mgr.OtherRects(this), (int)(12 * S), (int)(8 * S)) with { H = Body.H };
-                SetBody(moved, persist: false);
-                return;
-            }
-            case DragMode.Resizing:
-            {
-                int dx = sp.X - _dragStartScreen.X, dy = sp.Y - _dragStartScreen.Y;
-                var b = _dragStartBody;
-                int l2 = b.X, t2 = b.Y, r2 = b.Right, b2 = b.Bottom;
-                if ((_resizeEdges & Edge.Left) != 0) l2 += dx;
-                if ((_resizeEdges & Edge.Right) != 0) r2 += dx;
-                if ((_resizeEdges & Edge.Top) != 0) t2 += dy;
-                if ((_resizeEdges & Edge.Bottom) != 0) b2 += dy;
-                var nr = RectI.FromLTRB(l2, t2, r2, b2);
-                if (!Native.KeyDown(Native.VK_MENU)) nr = Snapper.SnapResize(nr, _resizeEdges, _mgr.WorkAreas, _mgr.OtherRects(this), (int)(12 * S), (int)(8 * S));
-                int minW = (int)(CellW + 2 * Pad), minH = (int)(TitleH + CellH * 0.6f);
-                if (nr.W < minW) nr = (_resizeEdges & Edge.Left) != 0 ? nr with { X = nr.Right - minW, W = minW } : nr with { W = minW };
-                if (nr.H < minH) nr = (_resizeEdges & Edge.Top) != 0 ? nr with { Y = nr.Bottom - minH, H = minH } : nr with { H = minH };
-                SetBody(nr, persist: false);
-                ClampScroll();
-                return;
-            }
-        }
-
-        var (zone, _, item) = Hit(p);
-        if (zone != _hoverZone || item != _hoverItem)
-        {
-            _hoverZone = zone;
-            _hoverItem = zone == Zone.Content ? item : -1;
+            _view.Hovered = true;
+            var tme = new TRACKMOUSEEVENT { cbSize = (uint)sizeof(TRACKMOUSEEVENT), dwFlags = Native.TME_LEAVE, hwndTrack = Hwnd };
+            Native.TrackMouseEvent(ref tme);
+            Native.KillTimer(Hwnd, TimerPeekClose);
+            if (Model.RolledUp && !_peeking && _mgr.Document.HoverPeek) Native.SetTimer(Hwnd, TimerPeekOpen, PeekOpenMs, 0);
             Render();
         }
+        var at = ToScreen(l);
+        if (_drag is Dragging.Moving or Dragging.Resizing) Native.GetCursorPos(out at); // the window it was measured from is on the move itself
+        if (_drag != Dragging.None && DragTo(at)) return;
+        var hit = HitClient(l);
+        if (hit == _view.Hover) return;
+        _view.Hover = hit;
+        Render();
     }
 
-    private bool PastDragThreshold(POINT sp) =>
-        Math.Abs(sp.X - _dragStartScreen.X) > Native.GetSystemMetrics(Native.SM_CXDRAG) ||
-        Math.Abs(sp.Y - _dragStartScreen.Y) > Native.GetSystemMetrics(Native.SM_CYDRAG);
-
-    private void OnLeftDown(nint w, nint l)
+    /// <summary>False if it isn't a drag yet.</summary>
+    private bool DragTo(POINT at)
     {
-        InlineEditor.Active?.Dispose();
-        Native.SetFocus(Hwnd);
-        var p = BodyPoint(l);
-        Native.GetCursorPos(out _dragStartScreen);
-        _dragStartBody = Body;
-        var (zone, edges, item) = Hit(p);
-        bool ctrl = ((int)w & Native.MK_CONTROL) != 0, shift = ((int)w & Native.MK_SHIFT) != 0;
-
-        switch (zone)
+        int dx = at.X - _dragFrom.X, dy = at.Y - _dragFrom.Y;
+        if (_drag is Dragging.Title or Dragging.Item)
         {
-            case Zone.Edge:
-                _drag = DragMode.Resizing; _resizeEdges = edges;
-                Native.SetCapture(Hwnd);
+            if (Math.Abs(dx) <= Native.GetSystemMetrics(Native.SM_CXDRAG) && Math.Abs(dy) <= Native.GetSystemMetrics(Native.SM_CYDRAG)) return false;
+            if (_drag == Dragging.Item) { EndDrag(); StartItemDrag(); return true; }
+            _drag = Dragging.Moving;
+            Raise();
+        }
+        var m = Metrics;
+        bool snap = !Native.KeyDown(Native.VK_MENU);
+        var (areas, fences) = snap && _drag is Dragging.Moving or Dragging.Resizing ? _mgr.SnapTargets(this) : ([], []);
+        switch (_drag)
+        {
+            case Dragging.Moving:
+                var moved = _dragBody.Offset(dx, dy);
+                if (snap) moved = Snapper.SnapMove(moved with { H = ShownHeight }, areas, fences, m.Inset, m.Px(8)) with { H = Body.H };
+                SetPlace(moved, Dpi);
                 break;
-            case Zone.Title:
-                _drag = DragMode.PendingTitle;
+            case Dragging.Resizing:
+                int Side(Edge edge, int moved) => (_dragEdges & edge) != 0 ? moved : 0;
+                var r = RectI.FromLTRB(_dragBody.X + Side(Edge.Left, dx), _dragBody.Y + Side(Edge.Top, dy), _dragBody.Right + Side(Edge.Right, dx), _dragBody.Bottom + Side(Edge.Bottom, dy));
+                if (snap) r = Snapper.SnapResize(r, _dragEdges, areas, fences, m.Inset, m.Px(8));
+                if (r.W < m.MinWidth) r = r with { X = (_dragEdges & Edge.Left) != 0 ? r.Right - m.MinWidth : r.X, W = m.MinWidth };
+                if (r.H < m.MinHeight) r = r with { Y = (_dragEdges & Edge.Top) != 0 ? r.Bottom - m.MinHeight : r.Y, H = m.MinHeight };
+                SetPlace(r, Dpi);
                 break;
-            case Zone.Content when item >= 0:
-                SelectByClick(item, ctrl, shift);
-                _pressedItem = item;
-                _drag = DragMode.PendingItem;
+            case Dragging.Thumb:
+                _scroll = _scrollTarget = m.ScrollByThumb(_dragScroll, dy);
+                Render();
                 break;
-            case Zone.Content:
-                if (!ctrl) _selected.Clear();
-                _focusItem = -1;
-                _drag = DragMode.PendingTitle; // dragging empty space moves the fence too
+            case Dragging.Band:
+                _bandTo = at;
+                if (BandBeyond != 0) _mgr.Animate(this); // scrolls until the end, also while the mouse rests
+                SelectInBand();
+                Render();
                 break;
         }
+        return true;
+    }
+
+    /// <summary>How far the mouse is above (less than 0) or below the items.</summary>
+    private int BandBeyond => _bandTo.Y - Body.Y is var y && y < Metrics.View.Y ? y - Metrics.View.Y : Math.Max(0, y - Metrics.View.Bottom);
+
+    private void SelectInBand()
+    {
+        // The other corner stays on its item when the fence scrolls.
+        int scroll = (int)MathF.Round(_scroll), x0 = _dragFrom.X - Body.X, y0 = _dragFrom.Y - Body.Y + _dragScroll - scroll, x1 = _bandTo.X - Body.X, y1 = _bandTo.Y - Body.Y;
+        _view.Band = RectI.FromLTRB(Math.Min(x0, x1), Math.Min(y0, y1), Math.Max(x0, x1) + 1, Math.Max(y0, y1) + 1);
+        Selection.Band(Metrics.In(_view.Band, scroll));
+    }
+
+    private void OnLeftDown(int keys, nint l)
+    {
+        InlineEditor.Commit();
+        Native.SetFocus(Hwnd);
+        _dragFrom = ToScreen(l);
+        (_dragBody, _dragScroll) = (Body, (int)MathF.Round(_scroll));
+        var hit = HitClient(l);
+        bool ctrl = (keys & Native.MK_CONTROL) != 0, shift = (keys & Native.MK_SHIFT) != 0;
+        _view.ShowFocus = false;
+        _selectWhenShown = null;
+        switch (hit.Part)
+        {
+            case FencePart.Edge:
+                (_drag, _dragEdges) = (Dragging.Resizing, hit.Edges);
+                break;
+            case FencePart.Title:
+                _drag = Dragging.Title;
+                break;
+            case FencePart.Item:
+                Selection.Press(hit.Item, ctrl, shift);
+                (_drag, _pressedItem) = (Dragging.Item, hit.Item);
+                break;
+            case FencePart.Content when Items.Count == 0: // nothing to select
+                _drag = Dragging.Title;
+                break;
+            case FencePart.Content:
+                Selection.BeginBand(keep: ctrl || shift);
+                (_drag, _bandTo) = (Dragging.Band, _dragFrom);
+                break;
+            case FencePart.Scrollbar:
+                var thumb = Metrics.Thumb(_dragScroll, wide: true);
+                int y = _dragFrom.Y - Body.Y;
+                if (y >= thumb.Y && y < thumb.Bottom) { _drag = Dragging.Thumb; _view.ThumbHeld = true; }
+                else ScrollBy(y < thumb.Y ? -Metrics.View.H : Metrics.View.H);
+                break;
+        }
+        // From the start: a button released outside would otherwise leave a drag behind that begins when the mouse is back.
+        if (_drag != Dragging.None) Native.SetCapture(Hwnd);
+        Render();
+    }
+
+    /// <summary>The button is up, or something took the mouse away.</summary>
+    private void EndDrag()
+    {
+        var was = _drag;
+        _drag = Dragging.None;
+        if (was != Dragging.None) Native.ReleaseCapture(); // comes back here through WM_CAPTURECHANGED
+        if (was is Dragging.None or Dragging.Title or Dragging.Item) return;
+        (_view.Band, _view.ThumbHeld) = (default, false);
+        Selection.EndBand();
+        if (was is Dragging.Moving or Dragging.Resizing) _mgr.CapturePlacement(this);
         Render();
     }
 
     private void OnLeftUp(nint l)
     {
-        var (zone, _, item) = Hit(BodyPoint(l));
-        var was = _drag;
-        _drag = DragMode.None;
-        if (was is DragMode.Moving or DragMode.Resizing) { Native.ReleaseCapture(); EndDrag(); return; }
-
-        if (zone == Zone.RollButton) ToggleRollUp();
-        else if (zone == Zone.MenuButton) ShowFenceMenu();
-        else if (was == DragMode.PendingItem && item >= 0 && item == _pressedItem && !Native.KeyDown(Native.VK_CONTROL) && !Native.KeyDown(Native.VK_SHIFT))
+        var (was, pressed, hit) = (_drag, _pressedItem, HitClient(l));
+        EndDrag();
+        if (was is Dragging.Item)
         {
-            _selected.Clear();
-            _selected.Add(Items[item].ParsingName);
+            if (hit.Item < 0 || hit.Item != pressed) return;
+            Selection.Click(hit.Item);
             Render();
         }
-    }
-
-    private void EndDrag()
-    {
-        _mgr.CapturePlacement(this);
-        _mgr.ScheduleSave();
+        else if (was != Dragging.None) return;
+        else if (hit.Part == FencePart.RollButton) ToggleRollUp();
+        else if (hit.Part == FencePart.MenuButton) ShowFenceMenu(MenuPoint);
+        else if (hit.Part == FencePart.Action) _mgr.ChangePortalFolder(this);
     }
 
     private void OnDoubleClick(nint l)
     {
-        var (zone, _, item) = Hit(BodyPoint(l));
-        if (zone == Zone.Title) ToggleRollUp();
-        else if (zone == Zone.Content && item >= 0) OpenSelection();
+        var hit = HitClient(l);
+        if (hit.Part == FencePart.Title) ToggleRollUp();
+        else if (hit.Part == FencePart.Item) OpenSelection();
+        else OnLeftDown(0, l); // the second of two quick clicks on a button
     }
 
     private void OnRightUp(nint l)
     {
-        var (zone, _, item) = Hit(BodyPoint(l));
-        Native.GetCursorPos(out var sp);
-        if (zone == Zone.Content && item >= 0)
-        {
-            if (!_selected.Contains(Items[item].ParsingName)) { _selected.Clear(); _selected.Add(Items[item].ParsingName); _focusItem = item; }
-            Render();
-            ShowItemMenu(sp);
-        }
-        else ShowFenceMenu(sp);
+        InlineEditor.Commit(); // can change what is where
+        Native.SetFocus(Hwnd);
+        var hit = HitClient(l);
+        Native.GetCursorPos(out var at);
+        if (hit.Part != FencePart.Item) { ShowFenceMenu(at); return; }
+        if (!Selection.Contains(Items[hit.Item].ParsingName)) Selection.Only(hit.Item);
+        Render();
+        ShowItemMenu(at);
     }
 
-    private void SelectByClick(int item, bool ctrl, bool shift)
+    // ---- keyboard -------------------------------------------------------------------------------
+
+    /// <summary>Reached with Tab.</summary>
+    public void FocusByKey()
     {
-        var items = Items;
-        string name = items[item].ParsingName;
-        _selectWhenShown = null;
-        if (shift && _anchorItem >= 0)
-        {
-            if (!ctrl) _selected.Clear();
-            int a = Math.Min(_anchorItem, item), b = Math.Max(_anchorItem, item);
-            for (int i = a; i <= b && i < items.Count; i++) _selected.Add(items[i].ParsingName);
-        }
-        else if (ctrl)
-        {
-            if (!_selected.Remove(name)) _selected.Add(name);
-            _anchorItem = item;
-        }
-        else
-        {
-            if (!_selected.Contains(name)) { _selected.Clear(); _selected.Add(name); }
-            _anchorItem = item;
-        }
-        _focusItem = item;
+        Native.SetFocus(Hwnd);
+        _view.ShowFocus = true;
+        if (Selection.Focus < 0 && Items.Count > 0) Selection.MoveTo(0, ctrl: true, shift: false);
+        Render();
     }
 
-    /// <summary>A portal on a server that doesn't answer: any shell call about its items would freeze all fences.</summary>
-    private bool Unreachable => Model.IsPortal && Portal is not { IsReachable: true };
+    private static bool IsRepeat(nint l) => (l >> 30 & 1) != 0;
 
-    /// <summary>What a command applies to; nothing while <see cref="Unreachable"/>.</summary>
-    private List<DesktopItem> SelectedItems() => Unreachable ? [] : Items.Where(i => _selected.Contains(i.ParsingName)).ToList();
-
-    private void OnKeyDown(int vk)
+    /// <param name="repeat">The key is being held down: that moves the focus on, but opens, pastes and undoes once.</param>
+    private void OnKeyDown(int vk, bool repeat)
     {
-        bool ctrl = Native.KeyDown(Native.VK_CONTROL), shift = Native.KeyDown(Native.VK_SHIFT);
-        var grid = Grid;
+        bool moves = vk is Native.VK_LEFT or Native.VK_RIGHT or Native.VK_UP or Native.VK_DOWN or Native.VK_PRIOR or Native.VK_NEXT or Native.VK_TAB;
+        if (repeat && !moves) return;
+        // AltGr counts as Ctrl + Alt, and types letters.
+        bool ctrl = Native.KeyDown(Native.VK_CONTROL) && !Native.KeyDown(Native.VK_MENU), shift = Native.KeyDown(Native.VK_SHIFT);
+        int page = Math.Max(1, Metrics.View.H / Metrics.Grid.CellH);
         switch (vk)
         {
-            case Native.VK_LEFT: case Native.VK_RIGHT: case Native.VK_UP: case Native.VK_DOWN:
-            {
-                int dx = vk == Native.VK_LEFT ? -1 : vk == Native.VK_RIGHT ? 1 : 0;
-                int dy = vk == Native.VK_UP ? -1 : vk == Native.VK_DOWN ? 1 : 0;
-                int to = grid.Navigate(_focusItem, dx, dy);
-                if (to >= 0) { SelectByClick(to, false, shift); EnsureVisible(to); Render(); }
-                break;
-            }
-            case Native.VK_HOME: if (Items.Count > 0) { SelectByClick(0, false, shift); EnsureVisible(0); Render(); } break;
-            case Native.VK_END: if (Items.Count > 0) { SelectByClick(Items.Count - 1, false, shift); EnsureVisible(Items.Count - 1); Render(); } break;
+            case Native.VK_LEFT: MoveFocus(Metrics.Grid.Navigate(Selection.Focus, -1, 0), ctrl, shift); break;
+            case Native.VK_RIGHT: MoveFocus(Metrics.Grid.Navigate(Selection.Focus, 1, 0), ctrl, shift); break;
+            case Native.VK_UP: MoveFocus(Metrics.Grid.Navigate(Selection.Focus, 0, -1), ctrl, shift); break;
+            case Native.VK_DOWN: MoveFocus(Metrics.Grid.Navigate(Selection.Focus, 0, 1), ctrl, shift); break;
+            case Native.VK_PRIOR: MoveFocus(Metrics.Grid.Navigate(Selection.Focus, 0, -page), ctrl, shift); break;
+            case Native.VK_NEXT: MoveFocus(Metrics.Grid.Navigate(Selection.Focus, 0, page), ctrl, shift); break;
+            case Native.VK_HOME: MoveFocus(Items.Count > 0 ? 0 : -1, ctrl, shift); break;
+            case Native.VK_END: MoveFocus(Items.Count - 1, ctrl, shift); break;
+            case Native.VK_TAB: _mgr.FocusNext(this, back: shift); break;
+            case Native.VK_SPACE when ctrl && Selection.Focus >= 0 && !IsRolledUp: Selection.Toggle(Selection.Focus); Render(); break;
+            case Native.VK_RETURN when IsRolledUp: ToggleRollUp(); break;
+            case Native.VK_RETURN when _view.Message?.Action is not null: _mgr.ChangePortalFolder(this); break;
             case Native.VK_RETURN: OpenSelection(); break;
-            case Native.VK_DELETE:
-                if (_selected.Count == 0) break;
-                ShellOps.InvokeVerb(SelectedItems().Select(i => i.Pidl).ToList(), "delete", Hwnd, shift);
-                Portal?.Poke();
-                break;
-            case Native.VK_F2: BeginRenameItem(); break;
+            case Native.VK_ESCAPE: Selection.Clear(); Render(); break;
+            case Native.VK_F2 when SelectedItems().Count > 0: BeginRenameItem(); break;
+            case Native.VK_F2: BeginRenameFence(); break;
             case Native.VK_F5: _mgr.RefreshAllIcons(); break;
-            case Native.VK_ESCAPE: _selected.Clear(); Render(); break;
-            case Native.VK_A when ctrl:
-                foreach (var i in Items) _selected.Add(i.ParsingName);
-                Render();
-                break;
-            case 0x43 when ctrl: InvokeOnSelection("copy"); break; // Ctrl+C
-            case 0x58 when ctrl: InvokeOnSelection("cut"); break;  // Ctrl+X
-            case Native.VK_APPS:
-                if (_focusItem >= 0)
-                {
-                    var c = Grid.Cell(_focusItem);
-                    ShowItemMenu(new POINT(Body.X + (int)(Pad + c.X + c.W / 2), Body.Y + (int)(ContentTop + c.Y + c.H / 2 - _scroll)));
-                }
-                break;
+            case Native.VK_DELETE: InvokeOnSelection("delete", shift); break;
+            case Native.VK_APPS: ShowMenuByKey(); break;
+            case 'A' when ctrl && !IsRolledUp: Selection.All(); Render(); break;
+            case 'C' when ctrl: InvokeOnSelection("copy"); break;
+            case 'X' when ctrl: InvokeOnSelection("cut"); break;
+            case 'V' when ctrl: Paste(); break;
+            case 'Z' when ctrl: _mgr.UndoByKey(); break;
         }
+    }
+
+    private void MoveFocus(int to, bool ctrl, bool shift)
+    {
+        if (to < 0 || IsRolledUp) return;
+        _selectWhenShown = null;
+        _view.ShowFocus = true;
+        Selection.MoveTo(to, ctrl, shift);
+        _scrollTarget = Metrics.ScrollTo(to, (int)MathF.Round(_scrollTarget));
+        _mgr.Animate(this); // paints it
     }
 
     /// <summary>Typing selects the next item whose name starts with what was typed, like in Explorer.</summary>
     private void OnChar(char c)
     {
-        if (Native.KeyDown(Native.VK_CONTROL) || Native.KeyDown(Native.VK_MENU)) return;
-        int to = _typeAhead.Next(c, Environment.TickCount64, Items.Select(i => i.DisplayName).ToList(), _focusItem);
-        if (to < 0) return;
-        _selected.Clear();
-        SelectByClick(to, ctrl: false, shift: false);
-        EnsureVisible(to);
-        Render();
+        if (Native.KeyDown(Native.VK_CONTROL) && !Native.KeyDown(Native.VK_MENU)) return; // Ctrl+Space; AltGr types letters
+        MoveFocus(_typeAhead.Next(c, Environment.TickCount64, Items.Select(i => i.DisplayName).ToList(), Selection.Focus), false, false);
     }
 
-    private void InvokeOnSelection(string verb)
+    // ---- what can be done with items ----------------------------------------------------------------
+
+    /// <summary>A portal on a server that doesn't answer: any shell call about its items would freeze all fences.</summary>
+    private bool Unreachable => Model.IsPortal && Portal is not { IsReachable: true };
+
+    /// <summary>What a command applies to; nothing while <see cref="Unreachable"/>, and nothing that the user can't see.</summary>
+    private List<DesktopItem> SelectedItems() => Unreachable || IsRolledUp ? [] : Items.Where(i => Selection.Contains(i.ParsingName)).ToList();
+
+    private void InvokeOnSelection(string verb, bool shift = false)
     {
-        if (_selected.Count > 0) ShellOps.InvokeVerb(SelectedItems().Select(i => i.Pidl).ToList(), verb, Hwnd);
+        var items = SelectedItems();
+        if (items.Count == 0) return;
+        ShellOps.InvokeVerb(items.ConvertAll(i => i.Pidl), verb, Hwnd, shift);
+        LookAgain(items, verb);
+    }
+
+    /// <summary>The shell works in the background, and news of changes can be late or missing.</summary>
+    private void LookAgain(List<DesktopItem> items, string? verb)
+    {
+        if (verb == "delete") _mgr.OnShellWork(Model, items.ConvertAll(i => i.ParsingName));
+        else if (Model.IsPortal) Portal?.Poke();
     }
 
     private void OpenSelection()
     {
-        foreach (var i in SelectedItems()) ShellOps.Open(i.Pidl, Hwnd);
+        var items = SelectedItems();
+        if (items.Count > ManyItems && Native.MessageBoxW(Hwnd, L.T("Open all {0} selected items?", items.Count), "OpenFences",
+                Native.MB_OKCANCEL | Native.MB_DEFBUTTON2 | Native.MB_ICONINFORMATION | Native.MB_SETFOREGROUND) != Native.IDOK) return;
+        foreach (var i in items) ShellOps.Open(i.Pidl, Hwnd);
     }
 
-    private void ScrollBy(float dy)
+    private void BeginRenameItem()
     {
-        _scrollTarget = Math.Clamp(_scrollTarget + dy, 0, MaxScroll);
-        Animate();
-    }
-
-    private void ClampScroll()
-    {
-        _scrollTarget = Math.Clamp(_scrollTarget, 0, MaxScroll);
-        _scroll = Math.Clamp(_scroll, 0, MaxScroll);
-    }
-
-    private void EnsureVisible(int index)
-    {
-        var c = Grid.Cell(index);
-        if (c.Y < _scrollTarget) _scrollTarget = c.Y;
-        else if (c.Bottom > _scrollTarget + ViewH) _scrollTarget = c.Bottom - ViewH;
-        ClampScroll();
-        Animate();
-    }
-
-    /// <summary>Called by the manager when item membership changed.</summary>
-    public void OnItemsChanged()
-    {
-        var items = Items;
-        _selected.IntersectWith(items.Select(i => i.ParsingName).ToHashSet(StringComparer.OrdinalIgnoreCase));
-        if (!ReferenceEquals(items, _shown))
+        if (Selection.Focus < 0 || Unreachable) return;
+        var item = Items[Selection.Focus];
+        var label = Metrics.LabelIn(Metrics.Cell(Selection.Focus, (int)MathF.Round(_scrollTarget)));
+        Edit(label.X, label.Y - Metrics.Px(2), label.W, Metrics.LabelLine + Metrics.Px(6), Metrics.LabelText, item.DisplayName, text =>
         {
-            int IndexOf(string name)
-            {
-                for (int i = 0; i < items.Count; i++)
-                    if (items[i].ParsingName.Equals(name, StringComparison.OrdinalIgnoreCase)) return i;
-                return -1;
-            }
-            // A portal re-sorts itself at any time: keep pointing at the same items, or F2 would rename another file.
-            int Follow(int old) => old >= 0 && old < _shown.Count ? IndexOf(_shown[old].ParsingName) : -1;
-            int focus = Follow(_focusItem);
-            _focusItem = focus >= 0 ? focus : Math.Min(_focusItem, items.Count - 1);
-            _anchorItem = Follow(_anchorItem);
-            _pressedItem = Follow(_pressedItem);
-            if (_hoverItem >= items.Count) _hoverItem = -1;
-            _shown = items;
-            if (_selectWhenShown is { } name && IndexOf(name) is >= 0 and var at) SelectByClick(at, ctrl: false, shift: false);
-        }
-        ClampScroll();
-        Render();
+            if (string.IsNullOrWhiteSpace(text) || text == item.DisplayName) return;
+            string? now = _mgr.RenameItem(item, text, Hwnd);
+            if (!Model.IsPortal) return;
+            _selectWhenShown = now;
+            Portal?.Poke();
+        });
     }
 
-    // ---- menus ---------------------------------------------------------------------------
-
-    private void ShowItemMenu(POINT screen)
-    {
-        var sel = SelectedItems();
-        if (sel.Count == 0) return;
-        _hoverInside = true;
-        var cmd = ShellMenuHost.Show(Hwnd, sel.Select(i => i.Pidl).ToList(), screen,
-            extra: Model.IsPortal ? [] : [(9001, L.T("Remove from fence"))], out string? verb);
-        if (cmd == 9001) _mgr.ReleaseToDesktop(sel.Select(i => i.ParsingName).ToList(), null, this);
-        else if (verb == "rename") BeginRenameItem();
-        else if (cmd != 0) Portal?.Poke();
-    }
-
-    private void ShowFenceMenu(POINT? at = null)
-    {
-        POINT pt;
-        if (at is { } a) pt = a;
-        else pt = new POINT(Body.Right - (int)(8 * S), Body.Y + (int)TitleH);
-        nint m = Native.CreatePopupMenu();
-        nint sizes = Native.CreatePopupMenu();
-        int cur = Model.IconSize;
-        Native.AppendMenuW(sizes, cur == 0 ? Native.MF_CHECKED : 0, 120, L.T("Match desktop"));
-        Native.AppendMenuW(sizes, cur == 32 ? Native.MF_CHECKED : 0, 121, L.T("Small"));
-        Native.AppendMenuW(sizes, cur == 48 ? Native.MF_CHECKED : 0, 122, L.T("Medium"));
-        Native.AppendMenuW(sizes, cur == 64 ? Native.MF_CHECKED : 0, 123, L.T("Large"));
-        Native.AppendMenuW(sizes, cur == 96 ? Native.MF_CHECKED : 0, 124, L.T("Extra large"));
-
-        nint transp = Native.CreatePopupMenu();
-        int[] levels = [0, 20, 40, 60, 80, 100];
-        int nearest = levels.MinBy(v => Math.Abs(v - Model.Transparency));
-        for (int i = 0; i < levels.Length; i++)
-            Native.AppendMenuW(transp, levels[i] == nearest ? Native.MF_CHECKED : 0, (nuint)(130 + i),
-                levels[i] switch { 0 => L.T("Solid"), 100 => L.T("Fully transparent"), _ => $"{levels[i]} %" });
-        Native.AppendMenuW(transp, Native.MF_SEPARATOR, 0, null);
-        Native.AppendMenuW(transp, 0, 139, L.T("Apply to all fences"));
-        Native.AppendMenuW(transp, Native.MF_GRAYED, 0, L.T("Ctrl + mouse wheel to fine-tune ({0} %)", Model.Transparency));
-
-        nint colors = Native.CreatePopupMenu();
-        string?[] palette = [null, .. Theme.FenceColors];
-        string[] colorNames =
-        [
-            L.T("Default"), L.T("Blue"), L.T("Teal"), L.T("Green"), L.T("Yellow"),
-            L.T("Orange"), L.T("Red"), L.T("Pink"), L.T("Purple"),
-        ];
-        for (int i = 0; i < palette.Length; i++)
-            Native.AppendMenuW(colors, string.Equals(palette[i], Model.Tint, StringComparison.OrdinalIgnoreCase) ? Native.MF_CHECKED : 0,
-                (nuint)(150 + i), colorNames[i]);
-
-        // A normal fence is sorted once; a portal stays sorted.
-        nint sort = Native.CreatePopupMenu();
-        uint Sorted(SortMode mode) => Model.IsPortal && Model.Sort == mode ? Native.MF_CHECKED : 0;
-        Native.AppendMenuW(sort, Sorted(SortMode.Name), 140, L.T("Name"));
-        Native.AppendMenuW(sort, Sorted(SortMode.Type), 141, L.T("Type"));
-        Native.AppendMenuW(sort, Sorted(SortMode.Modified), 142, L.T("Date modified"));
-
-        var portal = Portal;
-        if (Model.IsPortal)
-        {
-            Native.AppendMenuW(m, Unreachable ? Native.MF_GRAYED : 0, 107, L.T("Open folder"));
-            Native.AppendMenuW(m, 0, 108, L.T("Change folder…"));
-            if (portal?.TotalCount > FolderPortal.MaxItems)
-                Native.AppendMenuW(m, Native.MF_GRAYED, 0, L.T("Showing the first {0} of {1} items", portal.Items.Count, portal.TotalCount));
-            Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-        }
-        Native.AppendMenuW(m, 0, 101, L.T("Rename fence"));
-        Native.AppendMenuW(m, 0, 102, IsRolledUp ? L.T("Expand") : L.T("Roll up"));
-        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)transp, L.T("Transparency"));
-        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)colors, L.T("Color"));
-        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)sizes, L.T("Icon size"));
-        Native.AppendMenuW(m, Native.MF_POPUP, (nuint)sort, L.T("Sort by"));
-        if (!Model.IsPortal)
-            Native.AppendMenuW(m, Native.MF_POPUP | (Model.Rule.IsActive ? Native.MF_CHECKED : 0), (nuint)CollectMenu(), L.T("Collect new desktop items"));
-        Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-        Native.AppendMenuW(m, 0, 104, L.T("New fence"));
-        Native.AppendMenuW(m, 0, 106, L.T("New folder portal…"));
-        Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-        Native.AppendMenuW(m, 0, 105, Model.IsPortal ? L.T("Remove fence (the folder and its files stay as they are)") : L.T("Remove fence (icons return to the desktop)"));
-
-        int cmd = Native.TrackPopupMenuEx(m, Native.TPM_RETURNCMD | Native.TPM_RIGHTBUTTON, pt.X, pt.Y, Hwnd, 0);
-        Native.DestroyMenu(m);
-        switch (cmd)
-        {
-            case 101: BeginRenameFence(); break;
-            case 102: ToggleRollUp(); break;
-            case 104: _mgr.CreateFenceNear(this); break;
-            case 105: _mgr.RemoveFence(this); break;
-            case 106: _mgr.CreatePortalInteractive(this); break;
-            case 107 when portal?.FolderPidl is { } folder: ShellOps.Open(folder, Hwnd); break;
-            case 108: _mgr.ChangePortalFolder(this); break;
-            case >= 140 and <= 142: _mgr.SortBy(this, (SortMode)(cmd - 140)); break;
-            case >= 150 and <= 158:
-                Model.Tint = palette[cmd - 150];
-                _mgr.ScheduleSave();
-                Render();
-                break;
-            case >= 160 and <= 167:
-                Model.Collect ^= CollectKinds[cmd - 160];
-                _mgr.ScheduleSave();
-                break;
-            case 170: BeginEditCollectPattern(); break;
-            case 171: _mgr.CollectNow(this); break;
-            case >= 130 and <= 135:
-                SetTransparency(levels[cmd - 130]);
-                break;
-            case 139:
-                _mgr.ApplyTransparencyToAll(Model.Transparency);
-                break;
-            case >= 120 and <= 124:
-                Model.IconSize = cmd switch { 121 => 32, 122 => 48, 123 => 64, 124 => 96, _ => 0 };
-                _mgr.ScheduleSave();
-                ClampScroll();
-                Render();
-                break;
-        }
-    }
-
-    private static readonly ItemKinds[] CollectKinds =
-        [ItemKinds.Apps, ItemKinds.Folders, ItemKinds.Documents, ItemKinds.Pictures, ItemKinds.Videos, ItemKinds.Music, ItemKinds.Archives, ItemKinds.Other];
-
-    private nint CollectMenu()
-    {
-        nint m = Native.CreatePopupMenu();
-        string[] names =
-        [
-            L.T("Apps and shortcuts"), L.T("Folders"), L.T("Documents"), L.T("Pictures"),
-            L.T("Videos"), L.T("Music"), L.T("Archives"), L.T("Other files"),
-        ];
-        for (int i = 0; i < names.Length; i++)
-            Native.AppendMenuW(m, (Model.Collect & CollectKinds[i]) != 0 ? Native.MF_CHECKED : 0, (nuint)(160 + i), names[i]);
-        Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-        Native.AppendMenuW(m, Model.CollectPattern is null ? 0 : Native.MF_CHECKED, 170,
-            Model.CollectPattern is { } p ? L.T("Name pattern: {0}", p.Replace("&", "&&")) : L.T("Name pattern…"));
-        Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-        Native.AppendMenuW(m, Model.Rule.IsActive ? 0 : Native.MF_GRAYED, 171, L.T("Collect matching items now"));
-        return m;
-    }
-
-    private void BeginEditCollectPattern() => EditInTitle(Model.CollectPattern ?? "", text =>
-    {
-        if (text is null) return; // Escape
-        Model.CollectPattern = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
-        _mgr.ScheduleSave();
-    }, cue: L.T("Names to collect, e.g. *.pdf; invoice"));
-
-    public void BeginRenameFence() => EditInTitle(Model.Title, text =>
+    public void BeginRenameFence() => EditTitle(Model.Title, text =>
     {
         if (!string.IsNullOrWhiteSpace(text)) { Model.Title = text.Trim(); _mgr.ScheduleSave(); }
         Render();
     });
 
-    private void EditInTitle(string text, Action<string?> done, string? cue = null)
+    private void BeginEditCollectPattern() => EditTitle(Model.CollectPattern ?? "", text =>
     {
-        var pos = _mgr.ToParent(new POINT(Body.X + (int)(8 * S), Body.Y + (int)(4 * S)));
-        InlineEditor.Begin(_mgr.Desktop.DefView, pos, Body.W - (int)(16 * S), (int)(TitleH - 8 * S), 13 * S, text, done, cue);
-    }
-
-    private void BeginRenameItem()
-    {
-        if (_focusItem < 0 || _focusItem >= Items.Count || Unreachable) return;
-        var item = Items[_focusItem];
-        var c = Grid.Cell(_focusItem);
-        int x = Body.X + (int)(Pad + c.X), y = Body.Y + (int)(ContentTop + Pad * 0.5f + c.Y - _scroll + IconPx + 8 * S);
-        var pos = _mgr.ToParent(new POINT(x, y));
-        InlineEditor.Begin(_mgr.Desktop.DefView, pos, (int)c.W, (int)(LabelPx * 1.9f), LabelPx, item.DisplayName, text =>
-        {
-            if (string.IsNullOrWhiteSpace(text) || text == item.DisplayName) return;
-            string? now = _mgr.RenameItem(item, text, Hwnd);
-            if (Portal is not { } portal) return;
-            _selectWhenShown = now;
-            portal.Poke();
-        });
-    }
-
-    // ---- drag & drop -------------------------------------------------------------------
-
-    private void StartItemDrag()
-    {
-        var sel = SelectedItems();
-        if (sel.Count == 0) return;
-        nint data = ShellOps.GetDataObject(sel.Select(i => i.Pidl).ToList(), Hwnd);
-        if (data == 0) return;
-        if (Model.IsPortal) { DragFromPortal(data); return; }
-        var names = sel.Select(i => i.ParsingName).ToList();
-        var source = new FenceDropSource(effect => _mgr.IsCursorOverBareDesktop(data, effect));
-        nint src = source.AsPointer();
-        int hr;
-        try
-        {
-            _mgr.InternalDrag = names;
-            _mgr.InternalDropHandled = false;
-            hr = Native.SHDoDragDrop(Hwnd, data, src, DropEffect.Copy | DropEffect.Move | DropEffect.Link, out _);
-        }
-        finally
-        {
-            _mgr.InternalDrag = null;
-            System.Runtime.InteropServices.Marshal.Release(src);
-            System.Runtime.InteropServices.Marshal.Release(data);
-        }
-        if (source.ReleasedOnDesktop)
-        {
-            Native.GetCursorPos(out var at);
-            _mgr.ReleaseToDesktop(names, at, this);
-        }
-        else if (hr == Native.DRAGDROP_S_DROP && !_mgr.InternalDropHandled)
-        {
-            _mgr.OnExternalDragOut(names);
-        }
-    }
-
-    /// <summary>
-    /// A plain shell drag, as from a folder window: Explorer moves or copies the files wherever they are
-    /// dropped, the desktop included. The returned effect is ignored: this side never deletes anything.
-    /// </summary>
-    private void DragFromPortal(nint data)
-    {
-        // A sandbox must not put files on the real desktop, so there (only) the release is cancelled.
-        nint src = AppPaths.Sandbox ? new FenceDropSource(effect => _mgr.IsCursorOverBareDesktop(data, effect)).AsPointer() : 0;
-        try { Native.SHDoDragDrop(Hwnd, data, src, DropEffect.Copy | DropEffect.Move | DropEffect.Link, out _); }
-        finally
-        {
-            if (src != 0) System.Runtime.InteropServices.Marshal.Release(src);
-            System.Runtime.InteropServices.Marshal.Release(data);
-        }
-        Portal?.Poke();
-    }
-
-    private int DropIndexAt(POINT screen)
-    {
-        float x = screen.X - Body.X - Pad, y = screen.Y - Body.Y - ContentTop - Pad * 0.5f + _scroll;
-        return Grid.InsertionIndex(x, y);
-    }
-
-    uint IDropHandler.DragEnter(nint dataObject, uint keyState, POINT pt, uint allowed)
-    {
-        _dropNames = ShellOps.NamesFromDataObject(dataObject);
-        if (Model.IsPortal) return PortalDragEnter(dataObject, keyState, pt, allowed);
-        _dropKind = _mgr.InternalDrag is not null ? DropKind.Internal
-            : _dropNames.Count > 0 && _dropNames.All(_mgr.IsDesktopItem) ? DropKind.Desktop
-            : DropKind.External;
-        if (Model.RolledUp) Peek(true);
-        _dropIndex = DropIndexAt(pt);
+        if (text is null) return; // Escape
+        Model.CollectPattern = string.IsNullOrWhiteSpace(text) ? null : text.Trim();
+        _mgr.ScheduleSave();
         Render();
-        return _dropKind == DropKind.External ? _mgr.ExternalDragEnter(dataObject, keyState, pt, allowed) : DropEffects.ForAdoption(allowed);
-    }
+    }, L.T("Names to collect, e.g. *.pdf; invoice"));
 
-    private uint PortalDragEnter(nint dataObject, uint keyState, POINT pt, uint allowed)
+    private void EditTitle(string text, Action<string?> done, string? cue = null)
     {
-        _dropKind = DropKind.Portal;
-        if (Model.RolledUp) Peek(true);
-        if (Portal is not { IsReachable: true } portal) return DropEffect.None; // don't make the shell look for a missing folder
-        _portalDrop = new DesktopDropForwarder(0) { TargetDir = portal.Folder, TargetPidl = portal.FolderPidl };
-        return ShowPortalDrop(keyState, _portalDrop.DragEnter(dataObject, keyState, pt, allowed));
+        var m = Metrics;
+        Edit(m.Px(8), m.Gap, Body.W - m.Px(16), m.Title - 2 * m.Gap, m.TitleText, text, done, cue);
     }
 
-    private uint ShowPortalDrop(uint keyState, uint effect)
-    {
-        if (IsOwnDrop(keyState)) effect = DropEffect.None;
-        int highlight = effect != DropEffect.None ? 0 : -1;
-        if (highlight != _dropIndex) { _dropIndex = highlight; Render(); }
-        return effect;
-    }
-
-    /// <summary>Items dropped onto the folder they are in already: only Ctrl (make copies) means something.</summary>
-    private bool IsOwnDrop(uint keyState) =>
-        (keyState & Native.MK_CONTROL) == 0 && Portal is { } portal && _dropNames.Count > 0 && _dropNames.All(portal.Contains);
-
-    uint IDropHandler.DragOver(uint keyState, POINT pt, uint allowed)
-    {
-        if (_dropKind == DropKind.Portal) return ShowPortalDrop(keyState, _portalDrop?.DragOver(keyState, pt, allowed) ?? DropEffect.None);
-        int idx = DropIndexAt(pt);
-        if (idx != _dropIndex) { _dropIndex = idx; Render(); }
-        return _dropKind == DropKind.External ? _mgr.ExternalDragOver(keyState, pt, allowed) : DropEffects.ForAdoption(allowed);
-    }
-
-    void IDropHandler.DragLeave()
-    {
-        if (_dropKind == DropKind.External) _mgr.ExternalDragLeave();
-        _portalDrop?.DragLeave();
-        _portalDrop = null;
-        _dropIndex = -1; _dropKind = DropKind.None;
-        if (_peeking) Native.SetTimer(Hwnd, TimerPeekClose, 350, 0);
-        Render();
-    }
-
-    uint IDropHandler.Drop(nint dataObject, uint keyState, POINT pt, uint allowed)
-    {
-        int index = _dropIndex < 0 ? Items.Count : _dropIndex;
-        var kind = _dropKind;
-        _dropIndex = -1; _dropKind = DropKind.None;
-        uint result = DropEffect.None;
-        switch (kind)
-        {
-            case DropKind.Internal:
-                // SAFETY: report DROPEFFECT_NONE. Returning MOVE to Explorer as the drag source would
-                // let it perform an "unoptimized move" cleanup and delete the originals.
-                _mgr.InternalDropHandled = true;
-                _mgr.Adopt(_dropNames, this, index);
-                break;
-            case DropKind.Desktop:
-                _mgr.AdoptFromDesktop(_dropNames, this, index);
-                break;
-            case DropKind.External:
-                result = _mgr.ExternalDrop(dataObject, keyState, pt, allowed, this, index);
-                break;
-            case DropKind.Portal when _portalDrop is { } target:
-                // The shell does the whole job, also for items from another fence: InternalDropHandled stays
-                // false, so that fence then notices by itself which of its files are gone.
-                _portalDrop = null;
-                if (IsOwnDrop(keyState)) target.DragLeave();
-                else result = target.Drop(dataObject, keyState, pt, allowed);
-                Portal?.Poke();
-                break;
-        }
-        Render();
-        return result;
-    }
+    /// <param name="x">In the fence's body.</param>
+    private void Edit(int x, int y, int w, int h, float textSize, string text, Action<string?> done, string? cue = null) =>
+        InlineEditor.Begin(_mgr.Explorer.DefView, _mgr.ToParent(new POINT(Body.X + x, Body.Y + y)), w, h, textSize, text, done, cue, _view.Theme);
 }

@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using OpenFences.App;
 
@@ -12,23 +11,16 @@ public class L10nTests
     private static readonly Regex Call = new(@"\bL\.T\(");
     private static readonly Regex LiteralCall = new(@"\bL\.T\(\s*""(?<key>(?:\\.|[^""\\\r\n])*)""(?=\s*[,)])");
 
-    private static string SourceDir([CallerFilePath] string testFile = "") =>
-        Path.GetFullPath(Path.Combine(Path.GetDirectoryName(testFile)!, "..", "..", "src"));
-
     /// <summary>Every key used in src, with the file that uses it, plus calls whose key isn't a literal.</summary>
     private static (Dictionary<string, string> Keys, List<string> NotLiteral) Scan()
     {
         var keys = new Dictionary<string, string>(StringComparer.Ordinal);
         var notLiteral = new List<string>();
-        var sep = Path.DirectorySeparatorChar;
-        foreach (var file in Directory.EnumerateFiles(SourceDir(), "*.cs", SearchOption.AllDirectories))
+        foreach (var (file, code) in SourceTests.Files())
         {
-            if (file.Contains($"{sep}obj{sep}") || file.Contains($"{sep}bin{sep}")) continue;
-            // Comments may mention L.T("…") without being a use.
-            string code = string.Join('\n', File.ReadLines(file).Where(l => !l.TrimStart().StartsWith("//", StringComparison.Ordinal)));
             var literals = LiteralCall.Matches(code);
-            foreach (Match m in literals) keys.TryAdd(Regex.Unescape(m.Groups["key"].Value), Path.GetFileName(file));
-            if (Call.Count(code) != literals.Count) notLiteral.Add(Path.GetFileName(file));
+            foreach (Match m in literals) keys.TryAdd(Regex.Unescape(m.Groups["key"].Value), file);
+            if (Call.Count(code) != literals.Count) notLiteral.Add(file);
         }
         return (keys, notLiteral);
     }
@@ -79,7 +71,6 @@ public class L10nTests
         try
         {
             L.Init(setting, CultureInfo.GetCultureInfo(windows));
-            Assert.Equal(chinese, L.IsChinese);
             Assert.Equal(chinese ? "新建栅栏" : "New fence", L.T("New fence"));
         }
         finally { L.Init("en"); } // the language is process-wide

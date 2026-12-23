@@ -1,3 +1,5 @@
+using System.Runtime.Intrinsics;
+
 namespace OpenFences.Core;
 
 /// <summary>Mirrors DESKTOP_WALLPAPER_POSITION.</summary>
@@ -35,55 +37,70 @@ public static class WallpaperMath
 }
 
 /// <summary>
-/// Separable box blur on premultiplied BGRA (3 passes ≈ Gaussian). Runs once per wallpaper
-/// change on a 1/4-scale image, so the result is effectively free at render time.
+/// Box blur of premultiplied BGRA in both directions; three passes look like a Gaussian blur. Keeps the sums
+/// of a sliding window, so the radius doesn't matter for the time it takes. All four channels at once.
 /// </summary>
 public static class BoxBlur
 {
+    /// <param name="radius">At most 90.</param>
     public static void Blur(Span<uint> px, int w, int h, int radius, int passes = 3)
     {
         if (radius <= 0 || w <= 0 || h <= 0) return;
-        var tmp = new uint[Math.Max(w, h)];
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(radius, 90);
+        var half = new uint[w * h];
+        var sums = new Vector128<int>[w];
         for (int p = 0; p < passes; p++)
         {
-            for (int y = 0; y < h; y++) PassRow(px.Slice(y * w, w), radius, tmp);
-            for (int x = 0; x < w; x++) PassColumn(px, x, w, h, radius);
+            for (int y = 0; y < h; y++) Across(px.Slice(y * w, w), half.AsSpan(y * w, w), radius);
+            Down(half, px, w, h, radius, sums);
         }
     }
 
-    private static void PassRow(Span<uint> line, int r, uint[] tmp)
+    private static void Across(ReadOnlySpan<uint> from, Span<uint> to, int r)
     {
-        line.CopyTo(tmp);
-        Run(tmp.AsSpan(0, line.Length), line, line.Length, r);
-    }
-
-    private static void PassColumn(Span<uint> px, int x, int w, int h, int r)
-    {
-        Span<uint> col = h <= 4096 ? stackalloc uint[h] : new uint[h];
-        for (int y = 0; y < h; y++) col[y] = px[y * w + x];
-        Span<uint> outCol = h <= 4096 ? stackalloc uint[h] : new uint[h];
-        Run(col, outCol, h, r);
-        for (int y = 0; y < h; y++) px[y * w + x] = outCol[y];
-    }
-
-    private static void Run(ReadOnlySpan<uint> src, Span<uint> dst, int n, int r)
-    {
-        int win = 2 * r + 1;
-        int sb = 0, sg = 0, sr = 0, sa = 0;
-        for (int i = -r; i <= r; i++) Add(src[Math.Clamp(i, 0, n - 1)], ref sb, ref sg, ref sr, ref sa, 1);
-        for (int i = 0; i < n; i++)
+        int last = from.Length - 1, share = Share(r);
+        var sum = Vector128<int>.Zero;
+        for (int i = -r; i <= r; i++) sum += Channels(from[Math.Clamp(i, 0, last)]);
+        for (int i = 0; i <= last; i++)
         {
-            dst[i] = (uint)(sb / win) | (uint)(sg / win) << 8 | (uint)(sr / win) << 16 | (uint)(sa / win) << 24;
-            Add(src[Math.Min(i + r + 1, n - 1)], ref sb, ref sg, ref sr, ref sa, 1);
-            Add(src[Math.Max(i - r, 0)], ref sb, ref sg, ref sr, ref sa, -1);
+            to[i] = Pixel(sum * share);
+            sum += Channels(from[Math.Min(i + r + 1, last)]) - Channels(from[Math.Max(i - r, 0)]);
         }
     }
 
-    private static void Add(uint c, ref int b, ref int g, ref int r, ref int a, int sign)
+    /// <summary>Row by row, which is how the memory is laid out, with a sum for every column.</summary>
+    private static void Down(ReadOnlySpan<uint> from, Span<uint> to, int w, int h, int r, Vector128<int>[] sums)
     {
-        b += sign * (int)(c & 0xFF);
-        g += sign * (int)((c >> 8) & 0xFF);
-        r += sign * (int)((c >> 16) & 0xFF);
-        a += sign * (int)(c >> 24);
+        int share = Share(r);
+        Array.Clear(sums);
+        for (int i = -r; i <= r; i++)
+        {
+            var row = from.Slice(Math.Clamp(i, 0, h - 1) * w, w);
+            for (int x = 0; x < row.Length; x++) sums[x] += Channels(row[x]);
+        }
+        for (int y = 0; y < h; y++)
+        {
+            ReadOnlySpan<uint> enters = from.Slice(Math.Min(y + r + 1, h - 1) * w, sums.Length), leaves = from.Slice(Math.Max(y - r, 0) * w, sums.Length);
+            var row = to.Slice(y * w, sums.Length);
+            for (int x = 0; x < sums.Length; x++)
+            {
+                row[x] = Pixel(sums[x] * share);
+                sums[x] += Channels(enters[x]) - Channels(leaves[x]);
+            }
+        }
+    }
+
+    // Dividing by the window's size: multiplied by its share of 2^23 and shifted, which is exact up to a window of 181.
+    private const int Shift = 23;
+    private static int Share(int r) => ((1 << Shift) + 2 * r) / (2 * r + 1);
+
+    private static Vector128<int> Channels(uint p) =>
+        Vector128.WidenLower(Vector128.WidenLower(Vector128.CreateScalar(p).AsByte())).AsInt32();
+
+    private static uint Pixel(Vector128<int> scaled)
+    {
+        var v = (scaled >>> Shift).AsUInt32();
+        var words = Vector128.Narrow(v, v);
+        return Vector128.Narrow(words, words).AsUInt32().ToScalar();
     }
 }

@@ -162,13 +162,6 @@ internal unsafe partial interface IDesktopWallpaper
     [PreserveSig] int GetPosition(out int position);
 }
 
-[GeneratedComInterface, Guid("3D8B0590-F691-11D2-8EA9-006097DF5BD4")]
-internal partial interface IDataObjectAsyncCapability
-{
-    [PreserveSig] int SetAsyncMode(int fDoOpAsync);
-    [PreserveSig] int GetAsyncMode(out int pfIsOpAsync);
-}
-
 [GeneratedComInterface, Guid("0000010E-0000-0000-C000-000000000046")]
 internal unsafe partial interface IDataObjectCom
 {
@@ -257,9 +250,6 @@ internal static class ShellGuids
     public static readonly Guid SID_STopLevelBrowser = new("4C96BE40-915C-11CF-99D3-00AA004AE837");
     public static readonly Guid FOLDERID_Desktop = new("B4BFCC3A-DB2C-424C-B029-7FE99A87C641");
     public static readonly Guid FOLDERID_PublicDesktop = new("C4AA340D-F20F-4863-AFEF-F87EF2E6BA25");
-
-    public static readonly Guid IID_IUnknown = new("00000000-0000-0000-C000-000000000046");
-    public static Guid IID<T>() => typeof(T).GUID;
 }
 
 /// <summary>Bridges raw COM pointers to source-generated RCWs.</summary>

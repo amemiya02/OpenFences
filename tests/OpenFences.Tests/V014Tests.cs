@@ -93,26 +93,13 @@ public sealed class DesktopStorageTests : IDisposable
     }
 
     [Fact]
-    public void ReplaceShortcut_NewOneLocked_KeepsTheFencedOne()
-    {
-        string stored = Path.Combine(_store, "App.lnk");
-        File.WriteAllText(stored, "old");
-        string fresh = DeskFile("App.lnk", "new");
-        using (new FileStream(fresh, FileMode.Open, FileAccess.Read, FileShare.Read)) // installer still writing
-            Assert.False(_s.ReplaceShortcut(stored, fresh, out _));
-        Assert.Equal("old", File.ReadAllText(stored));
-        Assert.Equal("new", File.ReadAllText(fresh));
-        Assert.Equal([stored], _s.List());
-    }
-
-    [Fact]
     public void ContentDiffers_TellsAPastedCopyFromAnUpdate()
     {
         string a = DeskFile("a.lnk", "same"), b = Path.Combine(_store, "a.lnk");
         File.WriteAllText(b, "same");
-        Assert.False(DesktopStorage.ContentDiffers(a, b));
+        Assert.False(DesktopStorage.TryContentDiffers(a, b, out _));
         File.WriteAllText(b, "updated target");
-        Assert.True(DesktopStorage.ContentDiffers(a, b));
+        Assert.True(DesktopStorage.TryContentDiffers(a, b, out _));
     }
 
     [Fact]
@@ -177,9 +164,8 @@ public sealed class PidlTests
         try
         {
             var pidl = Pidl.FromPath(f)!;
-            Assert.False(pidl.IsDesktopChild);
             Assert.False(pidl.Parent.IsEmpty);
-            Assert.True(pidl.Last.IsDesktopChild);
+            Assert.True(pidl.Last.Parent.IsEmpty);
             Assert.Equal(pidl, Pidl.Combine(pidl.Parent, pidl.Last));
             Assert.Equal(Path.GetDirectoryName(f), ShellOps.ParsingName(pidl.Parent), ignoreCase: true);
         }
@@ -190,7 +176,6 @@ public sealed class PidlTests
     public void DesktopChild_HasTheEmptyPidlAsParent()
     {
         var thisPc = Pidl.FromPath("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")!;
-        Assert.True(thisPc.IsDesktopChild);
         Assert.True(thisPc.Parent.IsEmpty);
         Assert.Equal(thisPc, thisPc.Last);
     }

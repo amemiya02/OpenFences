@@ -37,8 +37,6 @@ public sealed class Pidl : IEquatable<Pidl>
         try { return FromNative(p); } finally { Native.CoTaskMemFree(p); }
     }
 
-    public static Pidl FromBytes(ReadOnlySpan<byte> bytes) => new(bytes.ToArray());
-
     /// <summary>Absolute PIDL of a file-system path, or null.</summary>
     public static Pidl? FromPath(string path) =>
         Native.SHParseDisplayName(path, 0, out nint p, 0, out _) >= 0 && p != 0 ? FromNativeAndFree(p) : null;
@@ -55,17 +53,6 @@ public sealed class Pidl : IEquatable<Pidl>
             off += cb;
         }
         return last;
-    }
-
-    /// <summary>True for a root-level item (a single item id): a direct child of the desktop root.</summary>
-    public bool IsDesktopChild
-    {
-        get
-        {
-            if (_bytes.Length < 2) return false;
-            int cb = BitConverter.ToUInt16(_bytes, 0);
-            return cb > 0 && cb + 2 <= _bytes.Length && BitConverter.ToUInt16(_bytes, cb) == 0;
-        }
     }
 
     /// <summary>The containing folder (the empty PIDL for desktop children).</summary>

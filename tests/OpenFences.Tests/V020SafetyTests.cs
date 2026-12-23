@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text.Json;
 using OpenFences.App;
 using OpenFences.Core;
 using OpenFences.Desktop;
@@ -64,10 +65,12 @@ public sealed class V020SafetyTests : IDisposable
     {
         var storage = new DesktopStorage(Dir("Desktop"), Dir("Storage"));
         string again = Write("Desktop/notes.txt", "version 2");
-        Assert.False(storage.HoldsName(again));
+        var space = new Workspace(new LayoutStore(Layout), new LayoutDocument());
+        space.Open(storage);
+        Assert.Null(space.NamesakeOf(again));
         Write("Storage/Notes.txt", "version 1");
-        Assert.True(storage.HoldsName(again)); // collecting it now would make "notes (2).txt"
-        Assert.False(storage.HoldsName(OnDesk("other.txt")));
+        Assert.NotNull(space.NamesakeOf(again)); // collecting it now would make "notes (2).txt"
+        Assert.Null(space.NamesakeOf(OnDesk("other.txt")));
     }
 
     [Fact]
@@ -300,15 +303,15 @@ public sealed class V020SafetyTests : IDisposable
     public void A_target_that_may_be_offline_does_not_count_as_deleted()
     {
         char free = Enumerable.Range('D', 23).Select(c => (char)c).Except(DriveInfo.GetDrives().Select(d => char.ToUpperInvariant(d.Name[0]))).First();
-        Assert.True(FenceManager.MayBeOffline(free + @":\Tools\tool.exe"));
-        Assert.True(FenceManager.MayBeOffline(@"\\server\share\tool.exe"));
-        Assert.True(FenceManager.MayBeOffline(@"\foo\bar.exe")); // rooted, but on no drive
-        Assert.True(FenceManager.MayBeOffline("/docs/page"));    // a .url file: URL=/docs/page
-        Assert.False(FenceManager.MayBeOffline(Path.Combine(_root, "deleted.exe")));
+        Assert.True(ShortcutUpdates.MayBeOffline(free + @":\Tools\tool.exe"));
+        Assert.True(ShortcutUpdates.MayBeOffline(@"\\server\share\tool.exe"));
+        Assert.True(ShortcutUpdates.MayBeOffline(@"\foo\bar.exe")); // rooted, but on no drive
+        Assert.True(ShortcutUpdates.MayBeOffline("/docs/page"));    // a .url file: URL=/docs/page
+        Assert.False(ShortcutUpdates.MayBeOffline(Path.Combine(_root, "deleted.exe")));
 
         // An app on a missing drive isn't a removed old version.
-        var existing = new FencedShortcutEntry(0, 0, @"C:\S\Tool 1.0.lnk", true, true, default, new ShortcutTarget(free + @":\Tools\tool.exe", ""),
-            TargetExists: FenceManager.MayBeOffline(free + @":\Tools\tool.exe"));
+        var existing = new FencedShortcutEntry(@"C:\S\Tool 1.0.lnk", true, true, default, new ShortcutTarget(free + @":\Tools\tool.exe", ""),
+            TargetExists: ShortcutUpdates.MayBeOffline(free + @":\Tools\tool.exe"));
         var incoming = new IncomingShortcut(@"C:\D\Tool 2.0.lnk", true, default, false, new ShortcutTarget(@"C:\Other\tool.exe", ""));
         Assert.Null(ShortcutMatcher.FindMatch(incoming, [existing], (_, _) => (true, false), out _));
     }
@@ -318,7 +321,7 @@ public sealed class V020SafetyTests : IDisposable
     {
         var target = new ShortcutTarget(@"C:\Apps\app.exe", "");
         var written = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
-        var fenced = new FencedShortcutEntry(0, 0, @"C:\S\App.lnk", true, true, written, target, true);
+        var fenced = new FencedShortcutEntry(@"C:\S\App.lnk", true, true, written, target, true);
         ShortcutMatchKind? Kind(bool isNew) => ShortcutMatcher.FindMatch(
             new IncomingShortcut(@"C:\D\Work App.lnk", true, written.AddDays(1), isNew, target), [fenced], (_, _) => (true, false), out _)?.Kind;
         Assert.Null(Kind(false));
@@ -329,7 +332,7 @@ public sealed class V020SafetyTests : IDisposable
 
     private string Layout => Path.Combine(Dir("data"), "layout.json");
     private static LayoutDocument Doc(string title, params string[] items) => new() { Fences = [new FenceModel { Title = title, Items = [.. items] }] };
-    private static string TitleIn(string file) => new LayoutStore(file).Load(readOnly: true).Fences.SingleOrDefault()?.Title ?? "(none)";
+    private static string TitleIn(string file) => JsonSerializer.Deserialize(File.ReadAllText(file), LayoutJson.Default.LayoutDocument)!.Fences.SingleOrDefault()?.Title ?? "(none)";
 
     [Fact]
     public void The_backup_is_the_layout_before_the_last_save()
@@ -448,17 +451,6 @@ public sealed class V020SafetyTests : IDisposable
         finally { scanner.Dispose(); }
     }
 
-    [Fact]
-    public void A_read_only_load_writes_nothing()
-    {
-        var store = new LayoutStore(Layout);
-        store.Save(Doc("kept")); store.Save(Doc("later"));
-        File.WriteAllText(Layout, "{ broken");
-        string[] before = Directory.GetFileSystemEntries(Dir("data"));
-        Assert.Equal("kept", new LayoutStore(Layout).Load(readOnly: true).Fences.Single().Title);
-        Assert.Equal(before, Directory.GetFileSystemEntries(Dir("data")));
-    }
-
     // ---- storage and layout from different times ---------------------------------------------------
 
     [Fact]
@@ -473,13 +465,13 @@ public sealed class V020SafetyTests : IDisposable
         };
 
         var doc = Old();
-        FenceManager.Reconcile(doc, storage, recovered: true);
+        StorageRecovery.Reconcile(doc, storage, recovered: true);
         Assert.Equal([OnDesk("a.txt"), At("b.txt"), At("gone.txt")], doc.Fences[0].Items); // b.txt belongs to the other fence
         Assert.Equal([OnDesk("b.txt"), At("c.txt")], doc.Fences[1].Items);
 
         // Normally such an entry is a deleted file, and one of that name on the desktop is another file.
         doc = Old();
-        FenceManager.Reconcile(doc, storage);
+        StorageRecovery.Reconcile(doc, storage);
         Assert.Equal(At("a.txt"), doc.Fences[0].Items[0]);
     }
 
@@ -492,7 +484,7 @@ public sealed class V020SafetyTests : IDisposable
         var doc = Doc("f", OnDesk("a.txt"), OnDesk("Chrome.lnk"));
         doc.Fences.Add(new FenceModel { FolderPath = Dir("Projects"), Items = [Path.Combine(storage.Dir, "a.txt")] }); // a portal owns nothing
         var saved = new List<(bool Returning, int Stored)>();
-        Assert.Equal((3, 0), FenceManager.RestoreOffline(doc, storage, recovered: false, d => saved.Add((d.ReturningFiles, storage.List().Count))));
+        Assert.Equal((3, 0), StorageRecovery.RestoreOffline(doc, storage, recovered: false, d => saved.Add((d.ReturningFiles, storage.List().Count))));
         Assert.Equal([(true, 2), (false, 0)], saved); // announced before the first fenced file moves
         Assert.Equal(["a.txt", "Chrome.lnk", "unclaimed.txt"], Directory.GetFiles(storage.DesktopDir).Select(Path.GetFileName).Order(StringComparer.OrdinalIgnoreCase));
         Assert.Equal([OnDesk("a.txt"), OnDesk("Chrome.lnk")], doc.Fences[0].Items);
@@ -514,7 +506,7 @@ public sealed class V020SafetyTests : IDisposable
 
         var next = new LayoutStore(Layout).Load();
         Assert.True(next.ReturningFiles);
-        FenceManager.Reconcile(next, storage);
+        StorageRecovery.Reconcile(next, storage);
         Assert.Equal([OnDesk("a.txt"), Path.Combine(storage.Dir, "b.txt")], next.Fences[0].Items);
         Assert.False(next.ReturningFiles);
     }
@@ -526,7 +518,7 @@ public sealed class V020SafetyTests : IDisposable
         string stored = Write("Storage/a.txt");
         var doc = Doc("one", stored);
         doc.Fences.Add(new FenceModel { Items = [OnDesk("a.txt")] }); // a deleted file that may come back
-        FenceManager.Reconcile(doc, storage);
+        StorageRecovery.Reconcile(doc, storage);
         Assert.Equal(OnDesk("a (2).txt"), storage.MoveOut(stored));
     }
 
@@ -576,11 +568,11 @@ public sealed class V020SafetyTests : IDisposable
     public void A_portal_knows_which_folders_it_depends_on()
     {
         var portal = new FenceModel { FolderPath = @"C:\Desk\Projects\Web" };
-        Assert.True(FenceManager.ShowsFolder(portal, @"C:\Desk\Projects"));
-        Assert.True(FenceManager.ShowsFolder(portal, @"c:\desk\projects\web"));
-        Assert.False(FenceManager.ShowsFolder(portal, @"C:\Desk\Projects\Web\sub"));
-        Assert.False(FenceManager.ShowsFolder(portal, @"C:\Desk\Proj"));
-        Assert.False(FenceManager.ShowsFolder(new FenceModel(), @"C:\Desk"));
+        Assert.True(Adoption.Shows(portal, @"C:\Desk\Projects"));
+        Assert.True(Adoption.Shows(portal, @"c:\desk\projects\web"));
+        Assert.False(Adoption.Shows(portal, @"C:\Desk\Projects\Web\sub"));
+        Assert.False(Adoption.Shows(portal, @"C:\Desk\Proj"));
+        Assert.False(Adoption.Shows(new FenceModel(), @"C:\Desk"));
     }
 
     [Fact]
@@ -589,7 +581,7 @@ public sealed class V020SafetyTests : IDisposable
         string home = Dir("home"), storage = Dir("home", "OpenFences Storage");
         Write("home/a.txt"); Dir("home", "OpenFences Storage 2");
         var ui = new Pump();
-        using var p = new FolderPortal(home + "\\", SortMode.Name, ui, _ => false, _ => { },
+        using var p = new FolderPortal(home + "\\", SortMode.Name, ui, _ => false, (_, _) => { },
             [storage.ToUpperInvariant(), Path.Combine(_root, "elsewhere", "OpenFences Storage 2")], retryMs: 60_000);
         ui.Until(() => p.State == PortalState.Ready, "first listing");
         Assert.Equal(["OpenFences Storage 2", "a.txt"], Names(p));
@@ -603,7 +595,7 @@ public sealed class V020SafetyTests : IDisposable
         File.Copy(Path.Combine(Environment.SystemDirectory, "where.exe"), Path.Combine(folder, "tool.exe"));
         var ui = new Pump();
         Write("A/B/C/new.txt");
-        using var p = new FolderPortal(folder, SortMode.Name, ui, _ => false, _ => { }, retryMs: 500);
+        using var p = new FolderPortal(folder, SortMode.Name, ui, _ => false, (_, _) => { }, retryMs: 500);
         ui.Until(() => p.Items.Count == 2, "first listing");
         int icons = 0;
         foreach (var i in p.Items) p.Icons.Request(i.Pidl, 48, _ => icons++);
@@ -628,13 +620,14 @@ public sealed class V020SafetyTests : IDisposable
         string folder = Dir("watched");
         string a = Write("watched/a.txt");
         var ui = new Pump();
-        using var p = new FolderPortal(folder, SortMode.Name, ui, _ => false, _ => { }, retryMs: 3_600_000); // no looking by itself
+        var changed = new List<string>();
+        using var p = new FolderPortal(folder, SortMode.Name, ui, _ => false, (_, files) => changed.AddRange(files), retryMs: 3_600_000); // no looking by itself
         ui.Until(() => p.Items.Count == 1, "first listing");
         ui.For(3_000); // the second look after registering is over too
         Write("watched/b.txt");
         ui.Until(() => p.Items.Count == 2, "new file");
         File.AppendAllText(a, "more");
-        ui.Until(() => p.StaleIcons.Contains(a), "new content");
+        ui.Until(() => changed.Contains(a), "new content");
         File.SetAttributes(a, FileAttributes.Hidden); // changes neither the folder nor the contents
         ui.Until(() => p.Items.Count == 1, "hidden");
         Assert.NotNull(ShellOps.Rename(Pidl.FromPath(folder)!, "elsewhere", 0));
@@ -648,7 +641,7 @@ public sealed class V020SafetyTests : IDisposable
         string folder = Dir("early");
         string a = Write("early/a.txt");
         var ui = new Pump();
-        using var p = new FolderPortal(folder, SortMode.Name, ui, _ => false, _ => { }, retryMs: 3_600_000);
+        using var p = new FolderPortal(folder, SortMode.Name, ui, _ => false, (_, _) => { }, retryMs: 3_600_000);
         ui.Until(() => p.Items.Count == 1, "first listing");
         File.SetAttributes(a, FileAttributes.Hidden);
         ui.Until(() => p.Items.Count == 0, "hidden");
@@ -660,7 +653,7 @@ public sealed class V020SafetyTests : IDisposable
         string folder = Dir("X", "Y");
         Write("X/Y/1.txt");
         var ui = new Pump();
-        using var p = new FolderPortal(folder, SortMode.Name, ui, _ => false, _ => { }, retryMs: 300);
+        using var p = new FolderPortal(folder, SortMode.Name, ui, _ => false, (_, _) => { }, retryMs: 300);
         ui.Until(() => p.Items.Count == 1, "first listing");
         Assert.True(p.IsReachable);
         var pidl = Pidl.FromPath(At("X"))!;
@@ -693,7 +686,7 @@ public sealed class V020SafetyTests : IDisposable
         for (int top = 1_990; top > 1_990 - perScreen * 2; top -= 10) Scroll(top); // back two screens: all still there
         Assert.True(inMemory.Count <= perScreen * 4 && before > 0);
         Assert.False(icons.Contains((@"C:\F\0", 48)));
-        Assert.True(icons.Contains((@"c:\f\1990", 48)));
+        Assert.True(icons.Contains((@"C:\F\1990", 48)));
     }
 
     [Fact]
@@ -708,19 +701,6 @@ public sealed class V020SafetyTests : IDisposable
         loader.Dispose();
         ui.For(2_000); // enough for all of them otherwise
         Assert.InRange(done, 1, 1_000);
-    }
-
-    [Fact]
-    public void Many_icons_can_be_forgotten_at_once()
-    {
-        using var r = new Renderer();
-        var px = new IconPixels(1, 1, [1, 2, 3, 255]);
-        foreach (var n in new[] { "a", "b", "c" }) foreach (int size in new[] { 32, 48 }) r.AddIcon(n, size, px);
-        r.ForgetIcons(new HashSet<string>(["A", "C"], StringComparer.OrdinalIgnoreCase).Contains);
-        Assert.Equal([("b", 32), ("b", 48)], r.IconPixels(_ => true).Select(i => (i.Name, i.Size)).Order());
-        r.RemoveIcon("B", 32);
-        Assert.False(r.HasIcon("b", 32));
-        Assert.True(r.HasIcon("b", 48));
     }
 
     // ---- drops and settings ----------------------------------------------------------------------------
@@ -963,8 +943,8 @@ public sealed class V020SafetyTests : IDisposable
         var disk = new HashSet<string>([doc, backup]);
         void Handle(string from, string to, long now) // FenceManager.OnShellChange
         {
-            foreach (var (name, other) in guard.TakeReappeared(disk.Contains, now)) FenceManager.RenameEntry(layout, other, name);
-            if (guard.ShouldFollow(from, to, disk.Contains, now) && FenceManager.RenameEntry(layout, from, to)) guard.Followed(from, to, now);
+            foreach (var (name, other) in guard.TakeReappeared(disk.Contains, now)) layout.Rename(other, name);
+            if (guard.ShouldFollow(from, to, disk.Contains, now) && layout.Rename(from, to)) guard.Followed(from, to, now);
         }
         for (int save = 1; save <= 4; save++)
         {
@@ -994,8 +974,8 @@ public sealed class V020SafetyTests : IDisposable
         Assert.Empty(guard.TakeReappeared(disk.Contains, 10_000));
 
         var doc = Doc("f", @"C:\S\new.txt", @"C:\S\b.txt");
-        Assert.True(FenceManager.RenameEntry(doc, @"C:\S\new.txt", @"C:\S\New.txt"));
-        Assert.False(FenceManager.RenameEntry(doc, @"C:\S\nothing.txt", @"C:\S\b.txt"));
+        Assert.True(doc.Rename(@"C:\S\new.txt", @"C:\S\New.txt"));
+        Assert.False(doc.Rename(@"C:\S\nothing.txt", @"C:\S\b.txt"));
         Assert.Equal([@"C:\S\New.txt", @"C:\S\b.txt"], doc.Fences[0].Items);
     }
 
@@ -1005,8 +985,8 @@ public sealed class V020SafetyTests : IDisposable
     {
         var doc = new LayoutDocument();
         doc.Fences.Add(new FenceModel { Items = [@"C:\S\a.txt", @"C:\S\old.txt", @"C:\S\z.txt"] });
-        Assert.True(FenceManager.RenameEntry(doc, @"C:\S\old.txt", @"C:\S\new.txt"));  // the notification
-        Assert.False(FenceManager.RenameEntry(doc, @"C:\S\old.txt", @"C:\S\new.txt")); // the call itself
+        Assert.True(doc.Rename(@"C:\S\old.txt", @"C:\S\new.txt"));  // the notification
+        Assert.False(doc.Rename(@"C:\S\old.txt", @"C:\S\new.txt")); // the call itself
         Assert.Equal([@"C:\S\a.txt", @"C:\S\new.txt", @"C:\S\z.txt"], doc.Fences[0].Items);
     }
 

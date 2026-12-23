@@ -12,7 +12,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\OpenFences.ico</ApplicationIcon>
 
-    <Version>0.2.0</Version>
+    <Version>0.2.1</Version>
     <Product>OpenFences</Product>
     <AssemblyTitle>OpenFences</AssemblyTitle>
     <Description>Native desktop icon organizer for Windows 10/11</Description>
@@ -32,7 +32,6 @@
     <StackTraceSupport>true</StackTraceSupport>
     <OptimizationPreference>Speed</OptimizationPreference>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
     <!-- IL2104 is SharpGen.Runtime's (Vortice) summary trim warning. It comes from
          TypeDataStorage building vtables by reflection for *managed implementations* of Vortice
@@ -43,6 +42,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="OpenFences.Tests" />
+    <InternalsVisibleTo Include="OpenFences.Bench" />
   </ItemGroup>
 
   <ItemGroup>

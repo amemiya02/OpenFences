@@ -14,7 +14,7 @@ public sealed class FenceModel
     public uint Dpi { get; set; } = 96;
     public bool RolledUp { get; set; }
     /// <summary>Desktop-absolute parsing names, in display order.</summary>
-    public List<string> Items { get; set; } = [];
+    public ItemList Items { get; set; } = [];
     /// <summary>Icon size in logical pixels; 0 = follow the desktop's icon size.</summary>
     public int IconSize { get; set; }
     /// <summary>Background transparency in percent: 0 = solid acrylic, 100 = only icons and labels.</summary>
@@ -59,6 +59,49 @@ public sealed class LayoutDocument
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool ReturningFiles { get; set; }
+
+    // ---- which item is in which fence: in one at most ----
+
+    public FenceModel? OwnerOf(string item)
+    {
+        foreach (var m in Fences) if (m.Items.Contains(item)) return m;
+        return null;
+    }
+
+    public bool IsFenced(string item) => OwnerOf(item) is not null;
+
+    [JsonIgnore]
+    public IEnumerable<string> AllItems => Fences.SelectMany(m => m.Items);
+
+    /// <summary>Puts items into a fence at a place in its list, and takes them out of every other place.</summary>
+    public void Place(IReadOnlyList<string> items, FenceModel fence, int index)
+    {
+        index = Math.Clamp(index, 0, fence.Items.Count);
+        foreach (var item in items)
+        {
+            if (fence.Items.IndexOf(item) is >= 0 and var old && old < index) index--;
+            Release(item);
+        }
+        foreach (var item in items)
+        {
+            int before = fence.Items.Count;
+            fence.Items.Insert(index, item);
+            index += fence.Items.Count - before; // the same item twice in the drop
+        }
+    }
+
+    public void Release(string item)
+    {
+        foreach (var m in Fences) m.Items.Remove(item);
+    }
+
+    /// <summary>The item goes on under a new path, in its old place. No other entry keeps that path.</summary>
+    public bool Rename(string from, string to)
+    {
+        if (OwnerOf(from) is not { } fence) return false;
+        foreach (var m in Fences) if (m != fence) m.Items.Remove(to);
+        return fence.Items.Replace(from, to);
+    }
 }
 
 [JsonSourceGenerationOptions(WriteIndented = true, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
@@ -91,9 +134,8 @@ public sealed class LayoutStore
     private (long Length, DateTime Written)? _checked;
     private bool _checkedGood;
 
-    /// <param name="readOnly">For benchmarks and probes, which may run beside a live instance: writes nothing at all.</param>
     /// <exception cref="IOException">The file is there but can't be read: better to fail than to start without the fences.</exception>
-    public LayoutDocument Load(bool readOnly = false)
+    public LayoutDocument Load()
     {
         RecoveredFromBackup = false;
         if (File.Exists(_path))
@@ -102,7 +144,7 @@ public sealed class LayoutStore
             var doc = ReadPatiently(_path);
             (_checked, _checkedGood) = (stamp, doc?.Fences.Count > 0);
             if (doc is not null) return doc;
-            if (!readOnly) KeepDamaged();
+            KeepDamaged();
         }
         // Starting empty would send every stored file back to the desktop, so prefer the last good copy.
         if (File.Exists(BackupPath) && ReadPatiently(BackupPath) is { } backup)

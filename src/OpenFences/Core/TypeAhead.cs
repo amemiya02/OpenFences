@@ -11,8 +11,6 @@ public sealed class TypeAhead
 
     public TypeAhead(int resetMs = 1_000) => _resetMs = resetMs;
 
-    public void Reset() => _text = "";
-
     /// <summary>
     /// Index to select, or -1. Typing extends the prefix; the same letter repeated cycles through the
     /// matches after <paramref name="current"/>. Falls back to a word start, then "contains".

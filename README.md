@@ -34,13 +34,14 @@ Group your desktop into translucent Fluent fences that roll up, scroll, snap tog
 
 **Fences that feel built into Windows**
 - Translucent Fluent acrylic, rounded corners and your accent color, in light and dark themes.
-- Roll a fence up to its title bar; hover a rolled-up fence to peek inside (tray → *Peek rolled-up
-  fences on hover*, on by default), and drag files over it to open it.
+- Roll a fence up to its title bar; hover a rolled-up fence to peek inside (tray → *Settings* →
+  *Peek rolled-up fences on hover*, on by default), and drag files over it to open it.
 - Fences snap to screen edges and dock to each other. Hold <kbd>Alt</kbd> to place freely.
 - Transparency per fence, from solid to just icons and labels (<kbd>Ctrl</kbd> + mouse wheel).
 - Icon size and colour per fence, sort by name, type or date modified, smooth scrolling for long
   fences.
-- English and Simplified Chinese UI. It follows the Windows language; tray → *Language* switches it.
+- English and Simplified Chinese UI. It follows the Windows language; tray → *Settings* → *Language*
+  switches it.
 - Remembers each fence's monitor and edge across docking, resolution and DPI changes.
 
 **Folder portals and auto-collect**
@@ -49,8 +50,10 @@ Group your desktop into translucent Fluent fences that roll up, scroll, snap tog
 
 **Your real files, the real Explorer**
 - The genuine Explorer context menu, drag and drop in and out, rename with <kbd>F2</kbd>,
-  <kbd>Del</kbd> to the Recycle Bin, <kbd>Ctrl</kbd>+<kbd>C</kbd>/<kbd>X</kbd>/<kbd>A</kbd>,
-  keyboard navigation, type-to-select, and thumbnails.
+  <kbd>Del</kbd> to the Recycle Bin, <kbd>Ctrl</kbd>+<kbd>C</kbd>/<kbd>X</kbd>/<kbd>V</kbd>/<kbd>A</kbd>,
+  a selection rectangle, keyboard navigation, type-to-select, and thumbnails.
+- <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes moving items into, out of and between fences, sorting, and even
+  removing a whole fence.
 - Fenced files never flash on the desktop, not even after a refresh (<kbd>F5</kbd>) or
   *Auto arrange*: they are kept in a storage folder while OpenFences runs. The few items that
   can't be moved are the exception ([details](#where-are-my-files-while-openfences-runs)).
@@ -70,7 +73,7 @@ Group your desktop into translucent Fluent fences that roll up, scroll, snap tog
 1. Download `OpenFences-<version>-win-x64.zip` from the
    [latest release](https://github.com/amemiya02/OpenFences/releases/latest).
 2. Unzip it anywhere, for example `%LOCALAPPDATA%\Programs\OpenFences`, and run `OpenFences.exe`.
-3. Optional: tray icon → **Start with Windows**. This registers a sign-in task for your account.
+3. Optional: tray icon → **Settings** → **Start with Windows**. This registers a sign-in task for your account.
 
 > [!NOTE]
 > The build is not code-signed yet, so SmartScreen may warn on first run. Every release ships a
@@ -87,17 +90,21 @@ Group your desktop into translucent Fluent fences that roll up, scroll, snap tog
 | Take items out | Drag them onto the desktop, or right-click → **Remove from fence** |
 | Show a folder | Tray icon or ⋯ → **New folder portal…**. A portal's ⋯ menu has **Open folder** and **Change folder…** |
 | Collect new items | ⋯ → **Collect new desktop items**: tick kinds, or set a **Name pattern…** such as `*.pdf; invoice`. **Collect matching items now** takes the existing ones |
-| Move / resize | Drag the title bar or empty space; drag an edge to resize |
+| Move / resize | Drag the title bar; drag an edge to resize. An empty fence can be dragged anywhere |
 | Roll up | Double-click the title, or click the chevron. Hover to peek |
-| Rename | ⋯ → **Rename fence**; <kbd>F2</kbd> renames the selected item |
-| Transparency | ⋯ → **Transparency**, or <kbd>Ctrl</kbd> + mouse wheel over a fence |
-| Color | ⋯ → **Color** |
+| Rename | <kbd>F2</kbd> renames the selected item, or the fence if none is selected (also ⋯ → **Rename fence**) |
+| Undo | <kbd>Ctrl</kbd>+<kbd>Z</kbd>, or **Undo: …** in the ⋯ or tray menu, which says what it takes back |
+| Transparency | <kbd>Ctrl</kbd> + mouse wheel over a fence, or ⋯ → **Appearance** → **Transparency** |
+| Color, icon size | ⋯ → **Appearance**. **Apply to all fences** gives every fence the same look |
 | Sort | ⋯ → **Sort by** → **Name**, **Type** or **Date modified**. A portal stays sorted; other fences are sorted once |
-| Open / select | Double-click or <kbd>Enter</kbd>; arrow keys, <kbd>Home</kbd>/<kbd>End</kbd>, <kbd>Ctrl</kbd>+<kbd>A</kbd>, or type a name |
-| Change language | Tray icon → **Language** |
+| Open | Double-click or <kbd>Enter</kbd> |
+| Select | Drag a rectangle from an empty spot, or <kbd>Ctrl</kbd>/<kbd>Shift</kbd> + click. Keys: arrows, <kbd>Home</kbd>/<kbd>End</kbd>, <kbd>PgUp</kbd>/<kbd>PgDn</kbd>, <kbd>Ctrl</kbd>+<kbd>A</kbd>, or type a name |
+| Go to the next fence | <kbd>Tab</kbd>; back with <kbd>Shift</kbd>+<kbd>Tab</kbd> |
+| Change language | Tray icon → **Settings** → **Language** |
 | Quit | Tray icon → **Exit (icons stay where the fences were)**. Fenced files return to the desktop |
 
-Settings and layout live in `%LOCALAPPDATA%\OpenFences`. Tray → **Open settings folder** opens it.
+Settings and layout live in `%LOCALAPPDATA%\OpenFences`. Tray → **Settings** →
+**Open settings folder** opens it.
 
 <details>
 <summary><b>Command line</b></summary>
@@ -105,7 +112,6 @@ Settings and layout live in `%LOCALAPPDATA%\OpenFences`. Tray → **Open setting
 | Option | What it does |
 |---|---|
 | `--diagnose` | Read-only health report, written to `diagnose.txt` in the settings folder |
-| `--bench` | Frame time, memory and GC report (`bench.txt`). Moves nothing |
 | `--restore-storage` | Moves every stored file back to the desktop without starting the UI. Does nothing while OpenFences is running |
 
 </details>
@@ -159,7 +165,7 @@ also disappears from the desktop of your other PCs, as with an item you drag int
 
 ### How do I uninstall?
 
-Turn off tray → **Start with Windows**, then tray → **Exit (icons stay where the fences were)**,
+Turn off tray → **Settings** → **Start with Windows**, then tray → **Exit (icons stay where the fences were)**,
 then delete the program folder and `%LOCALAPPDATA%\OpenFences`. If you removed OpenFences without
 exiting it first, run `OpenFences.exe --restore-storage` or move the files out of
 `%USERPROFILE%\OpenFences Storage` yourself.
@@ -174,19 +180,19 @@ running.
 
 At most once a day, an anonymous request to `api.github.com` with a generic `OpenFences/<version>`
 user agent. Only after you confirm an update is the release downloaded, from GitHub. Turn the
-check off with tray → **Check for updates automatically**.
+check off with tray → **Settings** → **Check for updates automatically**.
 
 ## Performance
 
-Measured on Windows 11 with 33 fenced items (NativeAOT release build):
+Measured on Windows 11 (NativeAOT release build), the start with 33 fenced items and the rest with 48:
 
 | | |
 |---|---|
 | Warm start → fences complete, with icons | 0.24 s |
 | Warm start → all icons re-extracted | 0.31 s |
-| CPU while idle | 0–16 ms over 30 s |
-| Memory | 24 MB private; 29 MB with a folder portal of 60 files |
-| Frame render (Direct2D) | 0.8 ms, no garbage collection |
+| CPU while idle | 0 ms over 30 s |
+| Memory | 21 MB private |
+| Painting a fence | 0.3 ms, no garbage collection |
 
 A warm start means that Windows still has the files in memory. The first start after signing in is
 slower, because everything comes from disk while other programs start too: 4 to 12 s with the 0.1
@@ -204,8 +210,16 @@ dotnet publish src/OpenFences -c Release -r win-x64 -o publish   # single native
 ```
 
 If `publish` reports that no platform linker was found, install the *Desktop development with
-C++* workload from Visual Studio Build Tools. The README screenshots are rendered by the app
-itself with a demo layout: `docs/screenshots/make-screenshots.ps1 -Exe publish/OpenFences.exe`.
+C++* workload from Visual Studio Build Tools.
+
+`tests/OpenFences.Bench` measures what a frame, a wallpaper and the lookups of a start take. It also
+paints every state of a fence, at three scalings and in three themes, and the screenshots above into PNG files. It
+shows no windows and touches none of your files:
+
+```powershell
+dotnet run --project tests/OpenFences.Bench -c Release
+dotnet run --project tests/OpenFences.Bench -c Release -- pictures bin/pictures
+```
 
 To try a build without touching your own desktop, use sandbox mode. With **both** variables below
 set, the second folder is treated as the Desktop, and the app leaves the real desktop view, the

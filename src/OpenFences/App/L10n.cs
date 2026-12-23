@@ -11,8 +11,6 @@ internal static class L
 {
     private static bool s_chinese;
 
-    public static bool IsChinese => s_chinese;
-
     /// <param name="setting">null = Windows UI language (any "zh*" → zh-Hans, else English).</param>
     public static void Init(string? setting) => Init(setting, CultureInfo.CurrentUICulture);
 
@@ -36,6 +34,8 @@ internal static class L
         ["Peek rolled-up fences on hover"] = "悬停时临时展开卷起的栅栏",
         ["Refresh desktop icons"] = "刷新桌面图标",
         ["Start with Windows"] = "开机启动",
+        ["Settings"] = "设置",
+        ["Undo: {0}"] = "撤销：{0}",
         ["Language"] = "语言",
         ["Windows default"] = "跟随 Windows",
         ["Open settings folder"] = "打开设置文件夹",
@@ -76,6 +76,7 @@ internal static class L
         // ---- fence body ----------------------------------------------------------------------
         ["Drop to add"] = "松开即可添加",
         ["Drag desktop icons here"] = "将桌面图标拖到此处",
+        ["New desktop items that match are collected here"] = "匹配的新桌面项目会自动收纳到此处",
         ["This folder is empty"] = "此文件夹为空",
         ["Folder not available"] = "文件夹当前不可用",
         ["This folder can't be shown"] = "无法显示此文件夹",
@@ -83,7 +84,13 @@ internal static class L
 
         // ---- fence menu ----------------------------------------------------------------------
         ["Remove from fence"] = "从栅栏中移出",
+        ["Paste"] = "粘贴",
+        ["Move to fence"] = "移到栅栏",
+        ["Sort"] = "排序",
+        ["Remove fence"] = "删除栅栏",
         ["Rename fence"] = "重命名栅栏",
+        ["Appearance"] = "外观",
+        ["Open all {0} selected items?"] = "要打开选中的全部 {0} 个项目吗？",
         ["Expand"] = "展开",
         ["Roll up"] = "卷起",
         ["Transparency"] = "透明度",
@@ -142,6 +149,7 @@ internal static class L
         ["OpenFences can't start, because its settings file can't be read right now:\n\n{0}\n\nYour fences and files are unchanged. Please close programs that may be using the file, then start OpenFences again."] = "OpenFences 无法启动，因为目前无法读取它的设置文件：\n\n{0}\n\n您的栅栏和文件没有任何变化。请关闭可能正在使用该文件的程序，然后重新启动 OpenFences。",
         ["Fence {0}"] = "栅栏 {0}",
         ["{0} item(s) are open in another program and stay in the fence for now:\n\n{1}\n\nClose them, then try again."] = "{0} 个项目正被其他程序打开，暂时留在栅栏中：\n\n{1}\n\n请关闭它们后重试。",
+        ["{0} file(s) stay on the desktop, because the old or the new one is open in another program:\n\n{1}\n\nClose it, then try again."] = "{0} 个文件仍留在桌面上，因为旧文件或新文件正被其他程序打开：\n\n{1}\n\n请关闭后重试。",
         ["{0} fenced item(s) are open in another program and could not be moved back to the desktop:\n\n{1}\n\nThey are safe in \"{2}\" and stay in their fence. They return to the desktop the next time OpenFences exits."] = "栅栏中有 {0} 个项目正被其他程序打开，无法移回桌面：\n\n{1}\n\n它们安全地保存在“{2}”中，并仍留在原栅栏里，下次退出 OpenFences 时会移回桌面。",
     };
 }

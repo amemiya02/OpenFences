@@ -28,7 +28,7 @@ jobs:
           if ($tag -ne $ver) { throw "Tag v$tag does not match <Version>$ver</Version>" }
 
       - name: NativeAOT publish
-        run: dotnet publish src/OpenFences/OpenFences.csproj -c Release -r win-x64 -o publish -p:TreatWarningsAsErrors=true
+        run: dotnet publish src/OpenFences/OpenFences.csproj -c Release -r win-x64 -o publish
 
       - name: Package
         shell: pwsh

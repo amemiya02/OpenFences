@@ -83,9 +83,6 @@ internal sealed class DesktopStorage
     /// <summary>True for a path directly inside the storage folder.</summary>
     public bool IsStored(string name) => DirOf(name).Equals(Dir, StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Something of this item's name is stored already.</summary>
-    public bool HoldsName(string path) => Exists(Path.Combine(Dir, Path.GetFileName(path)));
-
     /// <summary>True for a real file or folder of the user's Desktop folder (not Public Desktop, not a virtual item).</summary>
     public bool IsMovable(string desktopName) =>
         DirOf(desktopName).Equals(DesktopDir, StringComparison.OrdinalIgnoreCase)
@@ -286,53 +283,23 @@ internal sealed class DesktopStorage
     /// "(old)" aside path: re-attaches the entry to the live file in storage (before reconciliation
     /// ejects it) or back to the desktop file if a previous boot already ejected it.
     /// </summary>
-    public int RepairCorruptedAsideEntries(IEnumerable<List<string>> fenceItemLists)
+    public int RepairCorruptedAsideEntries(IEnumerable<Model.ItemList> fenceItemLists)
     {
         var lists = fenceItemLists.ToList();
         var claimed = new HashSet<string>(lists.SelectMany(l => l), StringComparer.OrdinalIgnoreCase);
         int repaired = 0;
         foreach (var items in lists)
-        {
-            for (int i = 0; i < items.Count; i++)
+            foreach (var p in items.ToArray())
             {
-                string p = items[i];
                 if (!TryStripAsideSuffix(p, out string orig) || !IsStored(p) || Exists(p)) continue; // cheapest test first
-                if (Exists(orig) && !claimed.Contains(orig))
-                {
-                    items[i] = orig;
-                    claimed.Add(orig);
-                    repaired++;
-                }
-                else
-                {
-                    string onDesk = Path.Combine(DesktopDir, Path.GetFileName(orig));
-                    if (Exists(onDesk) && !claimed.Contains(onDesk))
-                    {
-                        items[i] = onDesk;
-                        claimed.Add(onDesk);
-                        repaired++;
-                    }
-                }
+                string onDesk = Path.Combine(DesktopDir, Path.GetFileName(orig));
+                string? live = Exists(orig) && !claimed.Contains(orig) ? orig : Exists(onDesk) && !claimed.Contains(onDesk) ? onDesk : null;
+                if (live is null) continue;
+                items.Replace(p, live);
+                claimed.Add(live);
+                repaired++;
             }
-        }
         return repaired;
-    }
-
-    /// <summary>
-    /// Replaces a stored shortcut with a newer one an installer or updater just put on the desktop
-    /// (WeChat, QQ and many others recreate their shortcut on every update). Reversible at every step:
-    /// the old shortcut is first set aside (<paramref name="aside"/>; the caller recycles it), and put
-    /// back if the new one can't be moved in. Returns false if nothing changed.
-    /// </summary>
-    public bool ReplaceShortcut(string stored, string desktopName, out string aside)
-    {
-        var outcome = ReplaceItem(stored, desktopName, out aside);
-        if (outcome != Outcome.Moved)
-        {
-            Log.Info($"Could not store the updated shortcut {desktopName} ({outcome}); kept the fenced one.");
-            return false;
-        }
-        return true;
     }
 
     public static bool IsShortcut(string name) =>
@@ -341,12 +308,7 @@ internal sealed class DesktopStorage
     /// <summary>
     /// True when two files differ in content. A pasted copy of a fenced shortcut is byte-identical;
     /// a shortcut recreated by an updater is not (it records the updated target's size and time).
-    /// </summary>
-    public static bool ContentDiffers(string a, string b) => TryContentDiffers(a, b, out _);
-
-    /// <summary>
-    /// Like <see cref="ContentDiffers"/>, but reports <paramref name="locked"/> when either file
-    /// cannot be read right now (e.g. an installer is still writing it) so the caller can retry.
+    /// <paramref name="locked"/>: one of them can't be read right now (an installer is still writing it), try again.
     /// </summary>
     public static bool TryContentDiffers(string a, string b, out bool locked)
     {

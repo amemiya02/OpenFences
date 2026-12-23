@@ -6,7 +6,11 @@ using Vortice.WIC;
 namespace OpenFences.Rendering;
 
 /// <summary>Blurred, downscaled image of the whole virtual screen's wallpaper (premultiplied BGRA).</summary>
-public sealed record WallpaperImage(int Width, int Height, uint[] Pixels, RectI Virtual, int Scale);
+public sealed record WallpaperImage(int Width, int Height, uint[] Pixels, RectI Virtual)
+{
+    /// <summary>One of its pixels is so many on the screen, in both directions.</summary>
+    public const int Scale = 4;
+}
 
 /// <summary>
 /// Reproduces what Explorer paints behind the icons (per-monitor wallpaper, fit mode and
@@ -16,7 +20,7 @@ public sealed record WallpaperImage(int Width, int Height, uint[] Pixels, RectI 
 /// </summary>
 public static unsafe class WallpaperComposer
 {
-    public const int Scale = 4;
+    private const int Scale = WallpaperImage.Scale;
     public const int BlurRadius = 10; // ×Scale ≈ 40 device px; three passes ≈ Gaussian
 
     public static Task<WallpaperImage> ComposeAsync()
@@ -80,7 +84,7 @@ public static unsafe class WallpaperComposer
         finally { ComHelper.Dispose(dw); }
 
         BoxBlur.Blur(px, w, h, BlurRadius);
-        return new WallpaperImage(w, h, px, virt, Scale);
+        return new WallpaperImage(w, h, px, virt);
     }
 
     private static string? TranscodedWallpaper()

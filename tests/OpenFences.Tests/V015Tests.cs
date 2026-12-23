@@ -1,5 +1,6 @@
 using System.Xml.Linq;
 using OpenFences.App;
+using OpenFences.Rendering;
 using OpenFences.Shell;
 
 namespace OpenFences.Tests;
@@ -10,7 +11,10 @@ public sealed class IconCacheTests : IDisposable
 
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 
-    private static IconPixels Px(byte v) => new(2, 2, Enumerable.Repeat(v, 16).ToArray());
+    private static Picture? Find(string path, string item, int size) =>
+        IconCache.Load(path).Find(item, ItemFacts.Read(item).Stamp).Where(i => i.Size == size).Select(i => i.Px).SingleOrDefault();
+
+    private static Picture Px(byte v) => new(2, 2, Enumerable.Repeat(v, 16).ToArray());
 
     [Fact]
     public void RoundTrip_ReturnsTheSavedPixels()
@@ -18,11 +22,11 @@ public sealed class IconCacheTests : IDisposable
         string item = Path.Combine(_dir, "a.lnk");
         File.WriteAllText(item, "x");
         string path = Path.Combine(_dir, "iconcache.bin");
-        IconCache.Load(path).Save([(item, 48, Px(7))]);
-        var got = IconCache.Load(path).Get(item, 48);
+        IconCache.Save(path, [new CachedIcon(item, 48, Px(7))]);
+        var got = Find(path, item, 48);
         Assert.NotNull(got);
         Assert.Equal(Px(7).Bgra, got.Bgra);
-        Assert.Null(IconCache.Load(path).Get(item, 32)); // other size: not cached
+        Assert.Null(Find(path, item, 32)); // other size: not cached
     }
 
     [Fact]
@@ -31,9 +35,9 @@ public sealed class IconCacheTests : IDisposable
         string item = Path.Combine(_dir, "a.lnk");
         File.WriteAllText(item, "x");
         string path = Path.Combine(_dir, "iconcache.bin");
-        IconCache.Load(path).Save([(item, 48, Px(7))]);
+        IconCache.Save(path, [new CachedIcon(item, 48, Px(7))]);
         File.WriteAllText(item, "a different, longer shortcut");
-        Assert.Null(IconCache.Load(path).Get(item, 48));
+        Assert.Null(Find(path, item, 48));
     }
 
     [Fact]
@@ -41,19 +45,19 @@ public sealed class IconCacheTests : IDisposable
     {
         const string thisPc = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
         string path = Path.Combine(_dir, "iconcache.bin");
-        IconCache.Load(path).Save([(thisPc, 48, Px(3))]);
-        Assert.NotNull(IconCache.Load(path).Get(thisPc, 48));
+        IconCache.Save(path, [new CachedIcon(thisPc, 48, Px(3))]);
+        Assert.NotNull(Find(path, thisPc, 48));
     }
 
     [Fact]
     public void CorruptOrMissingFile_IsAnEmptyCache()
     {
         string path = Path.Combine(_dir, "iconcache.bin");
-        Assert.Null(IconCache.Load(path).Get("x", 48));
+        Assert.Empty(IconCache.Load(path).Find("x", 0));
         File.WriteAllBytes(path, [1, 2, 3, 4, 5, 6, 7]);
-        Assert.Null(IconCache.Load(path).Get("x", 48));
+        Assert.Empty(IconCache.Load(path).Find("x", 0));
         File.WriteAllBytes(path, BitConverter.GetBytes(0x4349464Fu).Concat(BitConverter.GetBytes(1)).Concat(BitConverter.GetBytes(5)).ToArray()); // truncated
-        Assert.Null(IconCache.Load(path).Get("x", 48));
+        Assert.Empty(IconCache.Load(path).Find("x", 0));
     }
 }
 
@@ -119,7 +123,7 @@ public sealed class IconCacheCorruptionTests
         var bytes = BitConverter.GetBytes(0x4349464Fu).Concat(BitConverter.GetBytes(1)).Concat(BitConverter.GetBytes(1))
             .Concat(Enumerable.Repeat((byte)0xFF, 8)).ToArray();
         File.WriteAllBytes(path, bytes);
-        Assert.Null(IconCache.Load(path).Get("x", 48));
+        Assert.Empty(IconCache.Load(path).Find("x", 0));
         Assert.False(File.Exists(path));
     }
 }

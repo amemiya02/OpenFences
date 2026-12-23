@@ -30,7 +30,7 @@ internal sealed class FolderPortal : IDisposable
 
     private readonly SynchronizationContext _ui;
     private readonly Func<string, bool> _isForbidden;
-    private readonly Action<IReadOnlyList<string>> _changed;
+    private readonly Action<IReadOnlyList<string>, IReadOnlyList<string>> _changed;
     private readonly int _retryMs;
     private readonly IReadOnlyList<string> _storageFolders;
     private List<Entry> _entries = [];
@@ -46,8 +46,6 @@ internal sealed class FolderPortal : IDisposable
     public int TotalCount { get; private set; }
     public Pidl? FolderPidl { get; private set; }
     public IconLoader Icons => _icons ??= new IconLoader(_ui, threads: 2);
-    /// <summary>Changed files whose old icon is still shown until the next draw asks for a fresh one.</summary>
-    public HashSet<string> StaleIcons { get; } = new(StringComparer.OrdinalIgnoreCase);
     public RecentIcons IconUse { get; } = new();
 
     /// <summary>
@@ -57,10 +55,10 @@ internal sealed class FolderPortal : IDisposable
     public bool IsReachable => State == PortalState.Ready && (!_remote || Environment.TickCount64 - Volatile.Read(ref _reachedAt) < _retryMs + 5_000);
 
     /// <param name="isForbidden">Called on the worker thread (it may touch the disk).</param>
-    /// <param name="changed">Called on the UI thread with the paths that disappeared since the last call.</param>
+    /// <param name="changed">Called on the UI thread with the paths that disappeared since the last call, and those of files that changed.</param>
     /// <param name="storageFolders">Not listed if they are in this folder: they are only reached through their fences.</param>
     public FolderPortal(string folder, SortMode sort, SynchronizationContext ui, Func<string, bool> isForbidden,
-        Action<IReadOnlyList<string>> changed, IReadOnlyList<string>? storageFolders = null, int retryMs = RetryMs)
+        Action<IReadOnlyList<string>, IReadOnlyList<string>> changed, IReadOnlyList<string>? storageFolders = null, int retryMs = RetryMs)
     {
         Folder = Path.TrimEndingDirectorySeparator(folder);
         _sort = sort;
@@ -87,7 +85,7 @@ internal sealed class FolderPortal : IDisposable
     {
         _sort = mode;
         Show(Sorted(_entries, mode));
-        _changed([]);
+        _changed([], []);
         if (TotalCount > Items.Count) RequestList(0); // the first 2000 are now other ones
     }
 
@@ -131,10 +129,8 @@ internal sealed class FolderPortal : IDisposable
         State = state;
         TotalCount = total;
         FolderPidl = folder ?? FolderPidl;
-        StaleIcons.UnionWith(stale);
-        StaleIcons.ExceptWith(gone);
         Show(sortedBy == _sort ? entries : Sorted(entries, _sort)); // the user may have re-sorted meanwhile
-        _changed(gone.ToList());
+        _changed(gone.ToList(), stale.Where(p => !gone.Contains(p)).ToList());
     }
 
     private static List<Entry> Sorted(IEnumerable<Entry> entries, SortMode mode) =>
@@ -449,7 +445,7 @@ internal sealed class RecentIcons
     public const int Minimum = 100;
     private const int Screens = 4;
 
-    private readonly Dictionary<(string Path, int Size), long> _drawn = new(Rendering.Renderer.IconKeyComparer.Instance);
+    private readonly Dictionary<(string Path, int Size), long> _drawn = [];
     private long _frame;
     private int _onScreen, _counting;
 

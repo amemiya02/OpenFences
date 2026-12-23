@@ -6,9 +6,10 @@ namespace OpenFences.Shell;
 /// Forwards a drag of items from outside the desktop to a folder's own shell drop target, so the
 /// shell performs the copy/move exactly as Explorer would. The target is the storage folder (items
 /// dropped into a fence never appear on the desktop), or the desktop when storage is unavailable.
-/// The fence then adopts the items once they appear.
+/// The fence then adopts the items once they appear. No owner window: Explorer's Replace/Skip question would
+/// belong to an invisible one and could stay behind other windows.
 /// </summary>
-internal sealed class DesktopDropForwarder(nint hwnd) : IDisposable
+internal sealed class DesktopDropForwarder : IDisposable
 {
     private IDropTarget? _target;
 
@@ -21,7 +22,7 @@ internal sealed class DesktopDropForwarder(nint hwnd) : IDisposable
     private int CreateTarget(out nint p)
     {
         p = 0;
-        if (TargetDir is null) return ShellOps.Desktop.CreateViewObject(hwnd, typeof(IDropTarget).GUID, out p);
+        if (TargetDir is null) return ShellOps.Desktop.CreateViewObject(0, typeof(IDropTarget).GUID, out p);
         var pidl = TargetPidl ?? Pidl.FromPath(TargetDir);
         if (pidl is null) return unchecked((int)0x80004005);
         nint pf;
@@ -29,18 +30,14 @@ internal sealed class DesktopDropForwarder(nint hwnd) : IDisposable
         using (var pin = pidl.Pin()) hr = ShellOps.Desktop.BindToObject(pin.Ptr, 0, typeof(IShellFolder).GUID, out pf);
         if (hr < 0 || pf == 0) return hr < 0 ? hr : unchecked((int)0x80004005);
         var folder = ComHelper.Wrap<IShellFolder>(pf);
-        try { return folder.CreateViewObject(hwnd, typeof(IDropTarget).GUID, out p); }
+        try { return folder.CreateViewObject(0, typeof(IDropTarget).GUID, out p); }
         finally { ComHelper.Dispose(folder); }
     }
-
-    /// <summary>HRESULT of acquiring the desktop drop target (diagnostics).</summary>
-    public int LastHr { get; private set; }
 
     public uint DragEnter(nint data, uint keys, POINT pt, uint allowed)
     {
         Release();
-        LastHr = CreateTarget(out nint p);
-        if (LastHr < 0 || p == 0) return DropEffect.None;
+        if (CreateTarget(out nint p) < 0 || p == 0) return DropEffect.None;
         _target = ComHelper.Wrap<IDropTarget>(p);
         uint eff = allowed;
         _target.DragEnter(data, keys, new POINTL { x = pt.X, y = pt.Y }, ref eff);
@@ -70,16 +67,16 @@ internal sealed class DesktopDropForwarder(nint hwnd) : IDisposable
         return eff;
     }
 
-    /// <summary>Where the shell will put each dropped item (in the target folder).</summary>
-    public IEnumerable<string> ExpectedNames(IEnumerable<string> sourceNames)
+    /// <summary>A drop without a mouse. False: this folder doesn't take it.</summary>
+    /// <param name="move">The files were cut.</param>
+    public bool Paste(nint data, bool move)
     {
-        string? desk = TargetDir ?? ShellOps.DesktopDirectory();
-        if (desk is null) yield break;
-        foreach (var n in sourceNames)
-        {
-            string fileName = Path.GetFileName(n.TrimEnd('\\'));
-            if (fileName.Length > 0) yield return Path.Combine(desk, fileName);
-        }
+        const uint any = DropEffect.Copy | DropEffect.Move | DropEffect.Link;
+        uint key = (uint)(move ? Native.MK_SHIFT : Native.MK_CONTROL);
+        // Without the left button the shell takes it for a drag with the right one, and asks with a menu.
+        if (DragEnter(data, key | Native.MK_LBUTTON, default, any) == DropEffect.None) { DragLeave(); return false; }
+        Drop(data, key, default, any);
+        return true;
     }
 
     private void Release()

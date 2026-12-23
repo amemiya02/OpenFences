@@ -13,7 +13,8 @@ This document records the decisions that shape the code and the invariants it mu
 | C++/WinRT + Direct2D | Equivalent at runtime, but slower to evolve and harder for contributors. NativeAOT gives C# the same deployment story (one native exe, no runtime) with source-generated interop. |
 
 The UI is roughly 30 rounded rectangles, some text and some bitmaps per fence, so a retained-mode
-framework adds cost without adding anything. Everything is drawn with Direct2D/DirectWrite.
+framework adds cost without adding anything. Direct2D and DirectWrite draw each text and shape once; a
+frame is then put together from these pictures (§2).
 P/Invoke uses `[LibraryImport]` and COM uses `[GeneratedComInterface]`/`[GeneratedComClass]`, so
 the build has no runtime marshalling stubs and `IsAotCompatible` reports **zero warnings**.
 
@@ -31,24 +32,35 @@ Progman / WorkerW
   never float above applications, and follow the view if Explorer re-parents it (the legacy
   WorkerW layout or a wallpaper engine).
 * Each fence is a **per-pixel-alpha layered child** (Win8+ feature, enabled by the manifest's
-  Win10 `supportedOS`). Direct2D renders into a premultiplied DIB that `UpdateLayeredWindow`
-  presents. Antialiased corners and the soft shadow are therefore real transparency.
-* The render target uses **software rasterisation by default**. It measured 2× faster p50,
-  14× better p99, about 3× less memory and zero idle CPU compared with a GPU target, which pays a
-  GPU→CPU readback every frame. Set `OPENFENCES_RENDER=hardware` to compare.
-* **One `ID2D1DCRenderTarget` is shared by every fence.** Fences render one after another on the UI
-  thread by rebinding the target to their own DIB, so icon bitmaps, the wallpaper backdrop, brushes
-  and text formats exist once in total, not once per fence.
+  Win10 `supportedOS`): `UpdateLayeredWindow` presents a premultiplied bitmap. Rounded corners and the
+  soft shadow are therefore real transparency.
+
+### How a frame is painted
+
+* **`FencePainter` puts a frame together from ready-made pictures** (`Renderer` keeps them as tiles: one
+  per text, symbol or shape, keyed by everything that decides how it looks). Direct2D only draws a tile the
+  first time it is needed. Binding its target to a bitmap costs about a millisecond before the first
+  shape, because it copies the whole surface back and forth, so a frame without new tiles leaves it alone.
+* `Canvas.Blend` lays the tiles over each other, four pixels at a time (`Vector128`), with the exact
+  rounding of `x / 255`. All fences share one canvas, because they are painted one after another on the
+  UI thread.
+* **Software rasterisation**, not the GPU: a GPU target pays a readback for every layered window. It
+  measured 2× slower at the median, 14× slower at p99, and took 3× the memory.
+* `FenceView` holds everything a picture depends on, and `FenceMetrics` every distance in it. Hit testing
+  uses the same metrics, so what is seen and what is clicked can't differ.
+* **Colours come from `Theme` only**, by meaning (surface, hover, selected, stroke …). A test enforces it. The
+  text colour is chosen for the wallpaper behind the fence: the theme's own if its contrast is at least
+  4.5 : 1 everywhere on it, else black or white, with a halo where the background alone isn't enough.
 
 ### Acrylic without DWM
 
 Layered child windows get no DWM blur, and the system backdrop for an inactive window is flat
 anyway. `WallpaperComposer` reproduces what Explorer paints: wallpaper per monitor via
 `IDesktopWallpaper`, Fill/Fit/Stretch/Center/Tile/Span, and the background colour. It builds this
-at ¼ resolution, applies a 3-pass box blur (≈ Gaussian), and runs once per wallpaper change in
-about 80 ms on a background thread. Each fence paints that image through a screen-aligned bitmap
-brush, then adds tint, luminosity noise and a hairline stroke: the Fluent acrylic recipe.
-**The result is opaque**, which is what makes icon parking (below) safe even in the fallback mode.
+at ¼ resolution, applies a 3-pass box blur (≈ Gaussian), and runs once per wallpaper change on a
+background thread. `Glass` enlarges the part behind a fence, tints it and adds a barely visible grain, which
+hides banding: the Fluent acrylic recipe, computed directly so that it keeps up with a fence that is
+being dragged. **The result is opaque**, which is what makes icon parking (below) safe even in the fallback mode.
 
 ## 3. Keeping fenced items off the desktop
 
@@ -83,7 +95,7 @@ Since 0.1.4, a fenced **file** leaves the Desktop folder instead.
   to the desktop. Names claimed by any fence entry are never reused for a new item.
 * While OpenFences runs, a file in storage that no fence claims can't be seen anywhere: a drop whose
   Replace/Skip question stayed open for longer than the drop is followed, or an export saved next to a
-  fenced document. Once it is closed and unchanged for about 10 s (`StrayFinder`), it is **added to a
+  fenced document. Once it is closed and unchanged for about 10 s (`LostFiles`, `StrayFinder`), it is **added to a
   fence where it lies**: the fence of its drop, else one with an item it belongs to (`app.db-wal` beside
   `app.db`), else the first one. It is never moved, because the program that wrote it may save to the
   same path again. Only without any normal fence does it go to the desktop (a folder with more than 300
@@ -110,7 +122,7 @@ Since 0.1.4, a fenced **file** leaves the Desktop folder instead.
 * A shortcut (`.lnk`/`.url`) recreated on the User or Public Desktop by an installer or updater
   replaces its matching fenced shortcut (by name, version-bumped name, or resolved target + args,
   recycling the old stored copy).
-* Measured with `storetest.ps1` on Windows 11 26200: across three refreshes (F5) the fenced file
+* Measured with a script on Windows 11 26200 (0.1.4): across three refreshes (F5) the fenced file
   appeared 0 times, polling the list-view item count continuously. A forced kill left the file in
   storage, and the next start resumed it. A drop from a folder landed in storage without ever
   appearing on the desktop.
@@ -129,7 +141,7 @@ IShellWindows.FindWindowSW(SWC_DESKTOP) → IServiceProvider(SID_STopLevelBrowse
 ```
 
 * `SelectAndPositionItems(SVSI_POSITIONITEM)` moves the real icon **off-screen**. This was
-  measured on Windows 11 26200 with `--probe-park`. With auto-arrange and align-to-grid **off**,
+  measured on Windows 11 26200. With auto-arrange and align-to-grid **off**,
   Explorer keeps any off-screen position indefinitely: (5920,5080), (−1000,−1000) and
   (30000,30000) all held. With align-to-grid **on**, it snaps the icon to the nearest free cell
   instead, so (5920,5080) lands in the bottom-right row.
@@ -235,7 +247,6 @@ layout must not be lost quietly.
   recovery, such an entry follows its file.
 * A `layout.json` that another program has locked is retried for 3 s. If it stays locked, OpenFences
   says so and doesn't start: starting without fences would be worse.
-* Benchmarks and probes load the layout read-only and write none of these files.
 
 ### 3.6 Sandbox mode
 
@@ -249,7 +260,7 @@ next to a real instance without touching real files.
 * The single-instance mutex carries a hash of the data folder.
 * `SandboxGuard` refuses to start (exit code 3) if a sandbox folder is, contains or lies inside the
   real Desktop, Public Desktop, storage folder or `%LOCALAPPDATA%\OpenFences`, compared after links
-  are resolved. The only other arguments accepted are `--bench` and `--restore-storage`.
+  are resolved. The only other argument accepted is `--restore-storage`.
 
 ### Invariants (do not break)
 
@@ -270,7 +281,7 @@ next to a real instance without touching real files.
 4. **Accept whatever drop effect the source allows** for items the fence re-files itself. Special
    shell folders only allow LINK. External drops are forwarded to the storage folder's own drop
    target, then adopted by what *arrives* (`ArrivalMatcher`), never by a guessed file name.
-5. Test, benchmark and diagnostic modes never write the user's layout or change Explorer
+5. Tests, benchmarks and `--diagnose` never write the user's layout or change Explorer
    settings. `OPENFENCES_DATA_DIR` alone redirects OpenFences' own files (layout, log, reports,
    storage), but a normal run still works on the real Desktop. Only sandbox mode (§3.6) isolates
    a run completely.
@@ -291,7 +302,7 @@ next to a real instance without touching real files.
 
 | Thread | Apartment | Work |
 |---|---|---|
-| UI | STA (OLE) | message loop, all windows, D2D rendering, in-proc shell calls, drag & drop |
+| UI | STA (OLE) | message loop, all windows, painting, in-proc shell calls, drag & drop |
 | `DesktopBridge` | STA | every IFolderView2 call (cross-process into Explorer) |
 | `IconLoader` ×2–4 | STA, normal priority | `IShellItemImageFactory` (thumbnails can be slow). Shared LIFO queue, so visible icons load first and one slow provider doesn't block the rest |
 | `Wallpaper` | STA, below-normal priority | `IDesktopWallpaper` + WIC decode + blur |
@@ -303,7 +314,34 @@ next to a real instance without touching real files.
 Async results come back to the UI thread through `Win32SyncContext`, a `SynchronizationContext`
 that posts to the host window, so UI code uses plain `await`.
 
-## 5. Performance budget
+## 5. Who does what
+
+`FenceManager` starts everything and passes events on; it holds no logic of the parts below. All of them
+live on the UI thread unless §4 says otherwise.
+
+| Part | Its one job |
+|---|---|
+| `Desktop/Workspace` | which item is in which fence and where its file is; every move into or out of storage |
+| `Desktop/Adoption`, `DropArrivals` | putting files into fences, with the Replace/Keep both/Skip question; what a drop still has to deliver |
+| `Desktop/StorageRecovery`, `LostFiles` | files whose fence entry went missing, at start and while running |
+| `Desktop/IconParking`, `DesktopRefreshHook` | everything that moves an icon in Explorer (§3.2) |
+| `Desktop/ShortcutUpdates`, `Collecting` | new shortcuts that replace fenced ones; the auto-collect rules |
+| `Model/LayoutHistory` | undo: which items were in which fence before an action |
+| `Shell/ItemIcons` | the pictures of items: which are wanted, loaded, outdated |
+| `Fences/FenceWindow` | one fence's window: mouse, keyboard, menus, drag and drop |
+| `Core/*` | rules without Windows: grid, selection, snapping, refresh timing, matching |
+
+**Undo** (`LayoutHistory`) covers moving items into, out of and between fences, sorting, and removing a
+fence, for 30 steps of this session. Files that were renamed or moved meanwhile are followed. What the
+shell does (deleting, renaming, pasting, dropping files from elsewhere) can't be taken back here; after it,
+<kbd>Ctrl</kbd>+<kbd>Z</kbd> does nothing until the next step is recorded, so that it can't take back something
+else by surprise. The menu entry, which names the step, still works.
+
+**Questions come before changes.** A message box lets messages in, so anything can happen while it is open,
+the end of the session included. `Adoption` therefore asks everything first and then moves the files in one
+go, and messages about files in use come after the step that they belong to is recorded.
+
+## 6. Performance budget
 
 * **Start-up runs in parallel.** `StartupPrefetch` begins in `Program.Main`, before the UI exists.
   Right after sign-in nothing is in the file cache, and loading one thing after another on the UI
@@ -322,23 +360,22 @@ that posts to the host window, so UI code uses plain `await`.
   `LogonTrigger` task starts at once and needs no admin rights. Because it can run before
   Explorer has a desktop, start-up waits for the desktop window and retries the first snapshot.
 
-* **Idle: effectively zero** when every fenced item is stored. The 3 s audit returns at once when
-  nothing is parked; measured 0–16 ms of CPU over 30 s, with about 24 MB private memory
-  (29 MB with a portal of 60 files and a collect rule).
-  With parked items (Public Desktop shortcuts, virtual items, files in use) the audit costs about
-  0.1 % of one core.
-* **Rendering** (`--bench`, software render target): 0.8 ms per frame to rasterise, about 0.4 ms
-  of managed draw calls, 120 B allocated per frame and no garbage collection. Rendering happens only on change. The animation timer runs only while a
-  scroll or roll-up animation is moving, and stops as soon as it settles.
-* Rendering cost scales with *visible* items: off-screen cells are culled before any draw call.
-* Saves are debounced (600 ms) and atomic (temp file, flush to disk, replace). Refreshes are debounced
-  (200 ms) and coalesced.
+* **Idle: effectively zero** when every fenced item is stored. The 3 s audit costs one file system call:
+  a file can only get lost when the storage folder changes. Measured with 3,000 fenced files: 2 system
+  calls every 3 s (0.2.0: 106), no CPU time. With parked items (Public Desktop shortcuts, virtual items,
+  files in use) the audit costs about 0.1 % of one core.
+* **Painting a frame** (`tests/OpenFences.Bench`, 560 × 700 px fence, median): 0.30 ms with 12 items,
+  0.45 ms with 300, no garbage collection. 0.2.0 needed 3.2 and 3.5 ms on the same PC. Painting happens
+  only on change. The animation timer runs only while a scroll or roll-up animation is moving, and stops
+  as soon as it settles.
+* Only visible items are painted.
+* Saves are debounced (600 ms) and atomic (temp file, flush to disk, replace). Refreshes wait for 200 ms
+  of quiet, but for no more than 1 s (`RefreshClock`).
 * Shell change notifications (`SHChangeNotifyRegister`) drive item refreshes. Note that Explorer's
   file-system notifications can stop working machine-wide (observed during testing, in every
-  folder, with or without OpenFences running). `--probe-notify` detects that state; restarting
-  Explorer clears it.
+  folder, with or without OpenFences running). Restarting Explorer clears it.
 
-## 6. Where OpenFences already goes beyond Fences
+## 7. Where OpenFences already goes beyond Fences
 
 * **Hover-peek**: rest the cursor on a rolled-up fence and it expands, then collapses when the
   cursor leaves. Drag-over expands it too, so you can drop into a rolled-up fence.
@@ -349,15 +386,14 @@ that posts to the host window, so UI code uses plain `await`.
 * **Graceful degradation**: quitting leaves the icons arranged as the fences were, instead of
   hiding them or piling them up.
 * **Native everything**: the real Explorer context menu (including IContextMenu3 submenus),
-  recycle-bin delete with undo, shell rename, cut/copy, thumbnails, keyboard navigation.
+  recycle-bin delete with undo, shell rename, cut/copy/paste, thumbnails, keyboard navigation.
 * **Read-only self-check**: `OpenFences.exe --diagnose`.
 
-## 7. Roadmap (next slices)
+## 8. Roadmap (next slices)
 
 1. Draw a new fence by right-dragging on the desktop. Needs a `WH_MOUSE_LL` hook on its own
    thread; the hit test against cached icon rects keeps the hook callback O(1).
 2. Double-click the desktop to hide or show all icons (same hook).
 3. Desktop pages: swipe between whole fence layouts.
-4. More per-fence appearance, such as title alignment. Settings window.
-5. DirectComposition presenter to replace `UpdateLayeredWindow` copies, for 120 Hz animation.
-6. Installer (MSIX), code signing, and win-arm64 builds.
+4. UI Automation, so that screen readers can read fences.
+5. Installer (MSIX), code signing, and win-arm64 builds.

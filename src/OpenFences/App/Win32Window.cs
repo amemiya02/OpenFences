@@ -126,6 +126,8 @@ public static class Log
 {
     private static readonly string s_path = AppPaths.File("openfences.log");
     private static readonly Lock s_lock = new();
+    private const long MaxBytes = 1 << 20;
+    private static bool s_sizeChecked;
 
     public static void Info(string msg) => Write("INFO", msg);
     public static void Error(string msg, Exception? ex = null) => Write("ERROR", ex is null ? msg : $"{msg}: {ex}");
@@ -137,6 +139,11 @@ public static class Log
             lock (s_lock)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(s_path)!);
+                if (!s_sizeChecked) // once per start is enough: a few lines a day
+                {
+                    s_sizeChecked = true;
+                    if (new FileInfo(s_path) is { Exists: true, Length: > MaxBytes }) File.Move(s_path, s_path + ".old", overwrite: true);
+                }
                 File.AppendAllText(s_path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} [{level}] {msg}{Environment.NewLine}");
             }
         }

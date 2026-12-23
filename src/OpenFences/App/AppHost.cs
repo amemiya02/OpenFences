@@ -19,7 +19,6 @@ internal sealed unsafe class AppHost : Win32Window
     private readonly uint _taskbarCreated = Native.RegisterWindowMessageW("TaskbarCreated");
     private Win32SyncContext _sync = null!;
     private FenceManager _mgr = null!;
-    private bool _bench;
     private nint _trayIcon;
 
     public static int Run(string[] args)
@@ -27,21 +26,13 @@ internal sealed unsafe class AppHost : Win32Window
         Native.SetProcessDpiAwarenessContext(Native.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         Native.OleInitialize(0);
         if (args.Contains("--diagnose")) return Diagnostics.Run();
-        if (args.Length > 0 && args[0] == "--probe-drop") return Diagnostics.ProbeDrop(args.Skip(1));
-        if (args.Contains("--update-now")) return UpdateNow();
-        if (args.Length > 1 && args[0] == "--probe-park") return Diagnostics.ProbePark(args[1..]);
-        if (args.Contains("--probe-notify")) return Diagnostics.ProbeNotify();
-        if (args.Length > 1 && args[0] == "--probe-flags") return Diagnostics.ProbeFlags(args[1]);
-        if (args.Length > 1 && args[0] == "--probe-refresh") return Diagnostics.ProbeRefresh(args[1], args.Length > 2 ? int.Parse(args[2]) : 3);
         var host = new AppHost();
         try
         {
             host.Create(Native.WS_EX_TOOLWINDOW, Native.WS_POPUP, 0, 0, 0, 0, 0, "OpenFences");
             host._sync = new Win32SyncContext(host.Hwnd);
             SynchronizationContext.SetSynchronizationContext(host._sync);
-            bool bench = args.Contains("--bench");
-            host._bench = bench;
-            try { host._mgr = new FenceManager(host.Hwnd, host._sync) { BenchMode = bench, Perf = bench ? new PerfRecorder() : null }; }
+            try { host._mgr = new FenceManager(host.Hwnd, host._sync); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 // Starting without the layout would empty every fence, so nothing has been touched.
@@ -59,9 +50,9 @@ internal sealed unsafe class AppHost : Win32Window
                 Log.Error("Unhandled exception", e.ExceptionObject as Exception);
                 host._mgr?.EmergencyRestore();
             };
-            _ = host.StartAsync(bench);
+            _ = host.StartAsync();
             // Off the UI thread: runs schtasks. A sandbox must not touch the real task.
-            if (!bench && !AppPaths.Sandbox) _ = Task.Run(AutoStart.MigrateAndCache);
+            if (!AppPaths.Sandbox) _ = Task.Run(AutoStart.MigrateAndCache);
 
             MSG msg;
             while (Native.GetMessageW(&msg, 0, 0, 0) > 0)
@@ -81,17 +72,11 @@ internal sealed unsafe class AppHost : Win32Window
         }
     }
 
-    private async Task StartAsync(bool bench)
+    private async Task StartAsync()
     {
         try
         {
             await _mgr.StartAsync();
-            if (bench)
-            {
-                await PerfRecorder.RunAsync(_mgr, () => _mgr.Fences);
-                Native.PostQuitMessage(0);
-                return;
-            }
             if (AppPaths.Sandbox) return; // no update check, no autostart state
             // First automatic update check shortly after startup, so it never competes with it.
             Native.SetTimer(Hwnd, TimerUpdateCheck, 20_000, 0);
@@ -173,7 +158,7 @@ internal sealed unsafe class AppHost : Win32Window
                 return;
             }
             Message(L.T("OpenFences can't update itself in its current folder (no write access).\nThe download page will open instead."), Native.MB_ICONWARNING);
-            Process.Start(new ProcessStartInfo { FileName = rel.PageUrl, UseShellExecute = true });
+            OpenWithShell(rel.PageUrl);
         }
         catch (Exception ex)
         {
@@ -200,21 +185,6 @@ internal sealed unsafe class AppHost : Win32Window
         title.AsSpan(0, Math.Min(title.Length, 63)).CopyTo(new Span<char>(nid.szInfoTitle, 64));
         text.AsSpan(0, Math.Min(text.Length, 255)).CopyTo(new Span<char>(nid.szInfo, 256));
         Native.Shell_NotifyIconW(Native.NIM_MODIFY, &nid);
-    }
-
-    /// <summary>`--update-now`: non-interactive check + verified install (used by tests and scripts).</summary>
-    public static int UpdateNow()
-    {
-        try
-        {
-            var latest = Updater.GetLatestAsync().GetAwaiter().GetResult();
-            if (latest is null || !Updater.IsNewer(latest.Version, Updater.Current)) { Log.Info($"--update-now: up to date ({Updater.Current})."); return 0; }
-            string staged = Updater.DownloadAndVerifyAsync(latest).GetAwaiter().GetResult();
-            bool ok = Updater.SwapAndRelaunch(staged);
-            Log.Info($"--update-now: {latest.Tag} {(ok ? "installed" : "could not be installed")}.");
-            return ok ? 0 : 2;
-        }
-        catch (Exception ex) { Log.Error("--update-now failed", ex); return 1; }
     }
 
     protected override nint OnMessage(uint msg, nint w, nint l, out bool handled)
@@ -258,14 +228,17 @@ internal sealed unsafe class AppHost : Win32Window
             }
             case Native.WM_SETTINGCHANGE:
                 if ((uint)w == SPI_SETDESKWALLPAPER) _ = _mgr.UpdateWallpaperAsync();
-                else _mgr.OnThemeChanged();
+                else
+                {
+                    _mgr.OnThemeMayHaveChanged();
+                    _mgr.OnMonitorsMayHaveChanged(); // the taskbar moved
+                }
                 return 0;
-            case Native.WM_DWMCOLORIZATIONCOLORCHANGED:
-            case Native.WM_THEMECHANGED:
-                _mgr.OnThemeChanged();
+            case Native.WM_DWMCOLORIZATIONCOLORCHANGED or Native.WM_THEMECHANGED:
+                _mgr.OnThemeMayHaveChanged();
                 return 0;
-            case Native.WM_DISPLAYCHANGE:
-                _mgr.OnDisplayChange();
+            case Native.WM_DISPLAYCHANGE or Native.WM_DPICHANGED:
+                _mgr.OnMonitorsMayHaveChanged();
                 return 0;
             case Native.WM_CLOSE:
                 Native.PostQuitMessage(0);
@@ -278,7 +251,7 @@ internal sealed unsafe class AppHost : Win32Window
                 // then we may never run again.
                 if (_mgr is null)
                 {
-                    if (!_bench) AutoStart.ScheduleStorageRestore("signed out while starting");
+                    AutoStart.ScheduleStorageRestore("signed out while starting");
                     return 1;
                 }
                 _mgr.Shutdown(keepStored: ((long)l & ENDSESSION_CLOSEAPP) == 0 && AutoStart.WillRunAtSignIn, sessionEnding: true);
@@ -328,84 +301,67 @@ internal sealed unsafe class AppHost : Win32Window
     {
         if (_trayMenuOpen || _restarting) return;
         _trayMenuOpen = true;
-        nint m = Native.CreatePopupMenu();
-        int cmd;
+        Action? run;
         try
         {
-            if (_available is { } upd)
-            {
-                Native.AppendMenuW(m, _updating || _prompting ? Native.MF_GRAYED : 0, 20, L.T("Update to {0} available…", upd.Version.ToString(3)));
-                Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-            }
-            uint early = _mgr.WindowsBuilt ? 0 : Native.MF_GRAYED; // start-up is about to create a window for every fence
-            Native.AppendMenuW(m, early, 1, L.T("New fence"));
-            Native.AppendMenuW(m, early, 8, L.T("New folder portal…"));
-            Native.AppendMenuW(m, early | (_mgr.FencesVisible ? Native.MF_CHECKED : 0), 2, L.T("Show fences"));
-            Native.AppendMenuW(m, _mgr.Document.HoverPeek ? Native.MF_CHECKED : 0, 3, L.T("Peek rolled-up fences on hover"));
-            Native.AppendMenuW(m, 0, 4, L.T("Refresh desktop icons"));
-            Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-            if (!AppPaths.Sandbox)
-                Native.AppendMenuW(m, AutoStart.IsEnabled ? Native.MF_CHECKED : 0, 6, L.T("Start with Windows"));
-            // Language names stay in their own language, so a wrong choice can always be undone.
-            nint languages = Native.CreatePopupMenu(); // owned (and destroyed) by m
-            string? language = _mgr.Document.Language;
-            Native.AppendMenuW(languages, language is null ? Native.MF_CHECKED : 0, 30, L.T("Windows default"));
-            Native.AppendMenuW(languages, language == "en" ? Native.MF_CHECKED : 0, 31, "English");
-            Native.AppendMenuW(languages, language == "zh-Hans" ? Native.MF_CHECKED : 0, 32, "简体中文");
-            Native.AppendMenuW(m, Native.MF_POPUP, (nuint)languages, L.T("Language"));
-            Native.AppendMenuW(m, 0, 5, L.T("Open settings folder"));
-            Native.AppendMenuW(m, _updating || _checking || AppPaths.Sandbox ? Native.MF_GRAYED : 0, 21,
-                _updating ? L.T("Updating…") : _checking ? L.T("Checking…") : L.T("Check for updates"));
-            Native.AppendMenuW(m, _mgr.Document.CheckForUpdates ? Native.MF_CHECKED : 0, 22, L.T("Check for updates automatically"));
-            Native.AppendMenuW(m, 0, 7, L.T("About OpenFences {0}", Updater.Current.ToString(3)));
-            Native.AppendMenuW(m, Native.MF_SEPARATOR, 0, null);
-            Native.AppendMenuW(m, 0, 9, L.T("Exit (icons stay where the fences were)"));
-
-            Native.GetCursorPos(out var pt);
+            Native.GetCursorPos(out var at);
             Native.SetForegroundWindow(Hwnd); // required so the menu closes when clicking elsewhere
-            cmd = Native.TrackPopupMenuEx(m, Native.TPM_RETURNCMD | Native.TPM_RIGHTBUTTON, pt.X, pt.Y, Hwnd, 0);
+            run = TrayMenu().Choose(Hwnd, at);
         }
-        finally
-        {
-            Native.DestroyMenu(m);
-            _trayMenuOpen = false;
-        }
-        if (_restarting) return;
-        switch (cmd)
-        {
-            case 1: _mgr.CreateFence(); break;
-            case 2: _mgr.SetFencesVisible(!_mgr.FencesVisible); break;
-            case 3: _mgr.Document.HoverPeek = !_mgr.Document.HoverPeek; _mgr.ScheduleSave(); break;
-            case 4: _mgr.RefreshAllIcons(); break;
-            case 5:
-                Directory.CreateDirectory(Path.GetDirectoryName(LayoutStore.DefaultPath)!);
-                Process.Start(new ProcessStartInfo { FileName = Path.GetDirectoryName(LayoutStore.DefaultPath)!, UseShellExecute = true });
-                break;
-            case 6:
-            {
-                bool want = !AutoStart.IsEnabled;
-                _ = Task.Run(() => AutoStart.Set(want)); // runs schtasks: never on the UI thread
-                break;
-            }
-            case 7:
-                Process.Start(new ProcessStartInfo { FileName = "https://github.com/amemiya02/OpenFences", UseShellExecute = true });
-                break;
-            case 8: _mgr.CreatePortalInteractive(); break;
-            case 20: PromptUpdate(); break;
-            case 21: _ = CheckForUpdatesAsync(interactive: true); break;
-            case 22: _mgr.Document.CheckForUpdates = !_mgr.Document.CheckForUpdates; _mgr.ScheduleSave(); break;
-            case 30: SetLanguage(null); break;
-            case 31: SetLanguage("en"); break;
-            case 32: SetLanguage("zh-Hans"); break;
-            case 9: Native.PostQuitMessage(0); break;
-        }
+        finally { _trayMenuOpen = false; }
+        if (!_restarting) run?.Invoke();
     }
+
+    private PopupMenu TrayMenu()
+    {
+        var doc = _mgr.Document;
+        bool ready = _mgr.WindowsBuilt; // or start-up is about to create a window for every fence
+        var menu = new PopupMenu();
+        if (_available is { } update)
+            menu.Add(L.T("Update to {0} available…", update.Version.ToString(3)), PromptUpdate, enabled: !_updating && !_prompting).Line();
+        menu.Add(L.T("New fence"), () => _mgr.CreateFence(), ready)
+            .Add(L.T("New folder portal…"), () => _mgr.CreatePortal(), ready);
+        if (_mgr.UndoLabel is { } undo) menu.Add(L.T("Undo: {0}", undo), _mgr.Undo, ready);
+        return menu.Line()
+            .Add(L.T("Show fences"), () => _mgr.SetFencesVisible(!_mgr.FencesVisible), ready, _mgr.FencesVisible)
+            .Add(L.T("Refresh desktop icons"), _mgr.RefreshAllIcons, ready)
+            .Line()
+            .Add(L.T("Settings"), SettingsMenu(doc))
+            .Add(L.T("About OpenFences {0}", Updater.Current.ToString(3)), () => OpenWithShell("https://github.com/amemiya02/OpenFences"))
+            .Line()
+            .Add(L.T("Exit (icons stay where the fences were)"), () => Native.PostQuitMessage(0));
+    }
+
+    private PopupMenu SettingsMenu(LayoutDocument doc)
+    {
+        // Language names stay in their own language, so a wrong choice can always be undone.
+        var languages = new PopupMenu();
+        foreach (var (name, language) in new[] { (L.T("Windows default"), null), ("English", "en"), ("简体中文", "zh-Hans") })
+            languages.Add(name, () => SetLanguage(language), check: doc.Language == language);
+        var menu = new PopupMenu();
+        if (!AppPaths.Sandbox)
+        {
+            bool want = !AutoStart.IsEnabled;
+            menu.Add(L.T("Start with Windows"), () => Task.Run(() => AutoStart.Set(want)), check: !want); // runs schtasks: never on the UI thread
+        }
+        return menu
+            .Add(L.T("Peek rolled-up fences on hover"), () => { doc.HoverPeek = !doc.HoverPeek; _mgr.ScheduleSave(); }, check: doc.HoverPeek)
+            .Add(L.T("Language"), languages)
+            .Line()
+            .Add(L.T("Check for updates automatically"), () => { doc.CheckForUpdates = !doc.CheckForUpdates; _mgr.ScheduleSave(); }, check: doc.CheckForUpdates)
+            .Add(_updating ? L.T("Updating…") : _checking ? L.T("Checking…") : L.T("Check for updates"),
+                () => _ = CheckForUpdatesAsync(interactive: true), enabled: !_updating && !_checking && !AppPaths.Sandbox)
+            .Line()
+            .Add(L.T("Open settings folder"), () => OpenWithShell(Path.GetDirectoryName(LayoutStore.DefaultPath)!));
+    }
+
+    private static void OpenWithShell(string target) => Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true });
 
     private void SetLanguage(string? language)
     {
         _mgr.Document.Language = language;
         L.Init(language);
-        _mgr.OnLanguageChanged();
+        _mgr.InvalidateAll();
         _mgr.ScheduleSave();
     }
 }

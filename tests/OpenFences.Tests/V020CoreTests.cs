@@ -335,8 +335,7 @@ public class TypeAheadTests
         Assert.Equal(1, t.Next('p', 10_100, Names, 0));
         Assert.Equal(1, t.Next('p', 10_200, Names, 1));
         Assert.Equal(2, t.Next('b', 20_000, Names, 1));
-        t.Reset();
-        Assert.Equal(4, t.Next('a', 20_001, Names, 2));
+        Assert.Equal(4, t.Next('a', 30_000, Names, 2));
     }
 
     [Fact]
@@ -354,9 +353,8 @@ public class TypeAheadTests
     {
         var t = new TypeAhead();
         Assert.Equal(3, t.Next('c', 0, Names, -1));
-        t.Reset();
-        t.Next('e', 0, ["x", "Pineapple"], -1);
-        Assert.Equal(1, t.Next('a', 1, ["x", "Pineapple"], -1));
+        t.Next('e', 5_000, ["x", "Pineapple"], -1);
+        Assert.Equal(1, t.Next('a', 5_001, ["x", "Pineapple"], -1));
     }
 
     [Fact]

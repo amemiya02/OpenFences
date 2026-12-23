@@ -11,6 +11,8 @@ public sealed record MonitorDesc(string Device, RectI Bounds, RectI WorkArea, ui
 public static class Placement
 {
     public const int EdgeAnchor = 24;
+    /// <summary>No fence can be made smaller than this: the saved size is damaged.</summary>
+    private const int Smallest = 48;
 
     public static MonitorDesc PickMonitor(string? device, RectI rect, IReadOnlyList<MonitorDesc> monitors)
     {
@@ -23,10 +25,10 @@ public static class Placement
     public static RectI Restore(RectI saved, RectI savedWorkArea, uint savedDpi, MonitorDesc target)
     {
         var wa = target.WorkArea;
-        if (saved.W <= 0 || saved.H <= 0) return Clamp(new RectI(wa.X + 32, wa.Y + 32, 300, 220), wa);
+        float scale = savedDpi == 0 ? 1f : target.Dpi / (float)savedDpi;
+        if (Math.Min(saved.W, saved.H) * Math.Min(1, scale) < Smallest) return Clamp(new RectI(wa.X + 32, wa.Y + 32, 300, 220), wa);
         if (savedWorkArea == wa && savedDpi == target.Dpi) return Clamp(saved, wa);
 
-        float scale = savedDpi == 0 ? 1f : target.Dpi / (float)savedDpi;
         int w = (int)MathF.Round(saved.W * scale), h = (int)MathF.Round(saved.H * scale);
 
         int x = AnchorAxis(saved.X, saved.W, savedWorkArea.X, savedWorkArea.W, wa.X, wa.W, w);

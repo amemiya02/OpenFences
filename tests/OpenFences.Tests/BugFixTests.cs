@@ -1,6 +1,8 @@
 using OpenFences.Core;
 using OpenFences.Desktop;
 using OpenFences.Interop;
+using OpenFences.Model;
+using OpenFences.Rendering;
 using OpenFences.Shell;
 
 namespace OpenFences.Tests;
@@ -186,7 +188,7 @@ public sealed class BugFixTests : IDisposable
         try
         {
             var rbPidl = Pidl.FromPath("::{645FF040-5081-101B-9F08-00AA002F954E}")!;
-            var target = ShellOps.GetDesktopItemDropTarget(rbPidl);
+            var target = TestShell.DropTargetOf(rbPidl);
             Assert.NotNull(target);
             try
             {
@@ -252,7 +254,7 @@ public sealed class BugFixTests : IDisposable
         var sysTarget = new ShortcutTarget(cmd, "");
         var fencedSys = new[]
         {
-            new FencedShortcutEntry(0, 0, Path.Combine(_store, "Terminal.lnk"), Exists: true, Stored: true, t0, sysTarget, TargetExists: true),
+            new FencedShortcutEntry(Path.Combine(_store, "Terminal.lnk"), Exists: true, Stored: true, t0, sysTarget, TargetExists: true),
         };
         var incomingSys = new IncomingShortcut(Path.Combine(_desk, "Command Prompt.lnk"), IsMovable: true, t1, IsNewlyAppeared: true, sysTarget);
         Assert.Null(ShortcutMatcher.FindMatch(incomingSys, fencedSys, (_, _) => (Differs: true, Locked: false), out _));
@@ -260,7 +262,7 @@ public sealed class BugFixTests : IDisposable
         var appTarget = new ShortcutTarget(@"C:\Apps\Tool\tool.exe", "");
         var fencedApp = new[]
         {
-            new FencedShortcutEntry(0, 0, Path.Combine(_store, "Tool.lnk"), Exists: true, Stored: true, t0, appTarget, TargetExists: true),
+            new FencedShortcutEntry(Path.Combine(_store, "Tool.lnk"), Exists: true, Stored: true, t0, appTarget, TargetExists: true),
         };
         var manualCopy = new IncomingShortcut(Path.Combine(_desk, "tool.exe - Shortcut.lnk"), IsMovable: true, t1, IsNewlyAppeared: true, appTarget);
         Assert.Null(ShortcutMatcher.FindMatch(manualCopy, fencedApp, (_, _) => (Differs: true, Locked: false), out _));
@@ -292,7 +294,7 @@ public sealed class BugFixTests : IDisposable
         var t1 = t0.AddMinutes(5);
         var fenced = new[]
         {
-            new FencedShortcutEntry(0, 0, Path.Combine(_store, "Discord.lnk"), Exists: true, Stored: true, t0, null, TargetExists: true),
+            new FencedShortcutEntry(Path.Combine(_store, "Discord.lnk"), Exists: true, Stored: true, t0, null, TargetExists: true),
         };
         var incoming = new IncomingShortcut(Path.Combine(_desk, "Discord.lnk"), IsMovable: true, t1, IsNewlyAppeared: true, null);
 
@@ -309,7 +311,7 @@ public sealed class BugFixTests : IDisposable
         var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         var fenced = new[]
         {
-            new FencedShortcutEntry(0, 0, Path.Combine(_store, "App.lnk"), Exists: true, Stored: true, t0, null, TargetExists: true),
+            new FencedShortcutEntry(Path.Combine(_store, "App.lnk"), Exists: true, Stored: true, t0, null, TargetExists: true),
         };
         var incoming = new IncomingShortcut(Path.Combine(_desk, "App.lnk"), IsMovable: true, t0, IsNewlyAppeared: true, null);
 
@@ -325,7 +327,7 @@ public sealed class BugFixTests : IDisposable
         var t1 = t0.AddHours(1);
         var fenced = new[]
         {
-            new FencedShortcutEntry(0, 2, Path.Combine(_store, "QQ.lnk"), Exists: true, Stored: true, t0, null, TargetExists: true),
+            new FencedShortcutEntry(Path.Combine(_store, "QQ.lnk"), Exists: true, Stored: true, t0, null, TargetExists: true),
         };
         var incoming = new IncomingShortcut(@"C:\Users\Public\Desktop\QQ.lnk", IsMovable: false, t1, IsNewlyAppeared: true, null);
 
@@ -333,7 +335,7 @@ public sealed class BugFixTests : IDisposable
         Assert.False(locked);
         Assert.NotNull(match);
         Assert.Equal(ShortcutMatchKind.SameName, match.Value.Kind);
-        Assert.Equal(2, match.Value.Existing.ItemIndex);
+        Assert.Equal(fenced[0], match.Value.Existing);
     }
 
     [Fact]
@@ -342,7 +344,7 @@ public sealed class BugFixTests : IDisposable
         var t1 = new DateTime(2026, 1, 2, 0, 0, 0, DateTimeKind.Utc);
         var fenced = new[]
         {
-            new FencedShortcutEntry(0, 1, @"C:\Users\Public\Desktop\LocalSend.lnk", Exists: false, Stored: false, default, null, TargetExists: false),
+            new FencedShortcutEntry(@"C:\Users\Public\Desktop\LocalSend.lnk", Exists: false, Stored: false, default, null, TargetExists: false),
         };
         var incoming = new IncomingShortcut(Path.Combine(_desk, "LocalSend.lnk"), IsMovable: true, t1, IsNewlyAppeared: true, null);
 
@@ -360,7 +362,7 @@ public sealed class BugFixTests : IDisposable
         var target = new ShortcutTarget(@"C:\Program Files (x86)\AOMEI Partition Assistant\PartAssist.exe", "");
         var fenced = new[]
         {
-            new FencedShortcutEntry(0, 0, Path.Combine(_store, "AOMEI Partition Assistant 11.0.0.lnk"), Exists: true, Stored: true, t0, target, TargetExists: true),
+            new FencedShortcutEntry(Path.Combine(_store, "AOMEI Partition Assistant 11.0.0.lnk"), Exists: true, Stored: true, t0, target, TargetExists: true),
         };
         var incoming = new IncomingShortcut(@"C:\Users\Public\Desktop\AOMEI Partition Assistant 11.1.0.lnk", IsMovable: false, t1, IsNewlyAppeared: true, target);
 
@@ -378,7 +380,7 @@ public sealed class BugFixTests : IDisposable
         var target = new ShortcutTarget(@"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.exe", "");
         var fenced = new[]
         {
-            new FencedShortcutEntry(0, 0, Path.Combine(_store, "VSCode.lnk"), Exists: true, Stored: true, t0, target, TargetExists: true),
+            new FencedShortcutEntry(Path.Combine(_store, "VSCode.lnk"), Exists: true, Stored: true, t0, target, TargetExists: true),
         };
         var incoming = new IncomingShortcut(Path.Combine(_desk, "Visual Studio Code.lnk"), IsMovable: true, t1, IsNewlyAppeared: true, target);
 
@@ -402,7 +404,7 @@ public sealed class BugFixTests : IDisposable
         var t0 = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         var fenced = new[]
         {
-            new FencedShortcutEntry(0, 0, Path.Combine(_store, "WeChat.lnk"), Exists: true, Stored: true, t0, null, TargetExists: true),
+            new FencedShortcutEntry(Path.Combine(_store, "WeChat.lnk"), Exists: true, Stored: true, t0, null, TargetExists: true),
         };
         var incoming = new IncomingShortcut(Path.Combine(_desk, "WeChat.lnk"), IsMovable: true, t0, IsNewlyAppeared: true, null);
 
@@ -429,7 +431,7 @@ public sealed class BugFixTests : IDisposable
         string exe = Path.Combine(_root, "FakeApp.exe");
         File.WriteAllText(exe, "");
         string lnk = Path.Combine(_desk, "FakeApp.lnk");
-        ShellOps.CreateShortcutForTest(lnk, exe, "--flag 1");
+        TestShell.CreateShortcut(lnk, exe, "--flag 1");
 
         var lnkTarget = ShellOps.ReadShortcutTarget(lnk);
         Assert.NotNull(lnkTarget);
@@ -457,7 +459,7 @@ public sealed class BugFixTests : IDisposable
         var t1 = new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc);
         var fenced = new[]
         {
-            new FencedShortcutEntry(0, 0, @"C:\Users\Public\Desktop\AOMEI Partition Assistant 11.0.0.lnk", Exists: false, Stored: false, default, null, TargetExists: false),
+            new FencedShortcutEntry(@"C:\Users\Public\Desktop\AOMEI Partition Assistant 11.0.0.lnk", Exists: false, Stored: false, default, null, TargetExists: false),
         };
         var incoming = new IncomingShortcut(@"C:\Users\Public\Desktop\AOMEI Partition Assistant 11.1.0.lnk", IsMovable: false, t1, IsNewlyAppeared: true, null);
         var match = ShortcutMatcher.FindMatch(incoming, fenced, (_, _) => (Differs: false, Locked: false), out _);
@@ -472,7 +474,7 @@ public sealed class BugFixTests : IDisposable
         var target = new ShortcutTarget(@"C:\Program Files\Tencent\WeChat\WeChat.exe", "");
         var fenced = new[]
         {
-            new FencedShortcutEntry(0, 0, Path.Combine(_store, "WeChat (2).lnk"), Exists: true, Stored: true, t0, target, TargetExists: true),
+            new FencedShortcutEntry(Path.Combine(_store, "WeChat (2).lnk"), Exists: true, Stored: true, t0, target, TargetExists: true),
         };
         var incoming = new IncomingShortcut(Path.Combine(_desk, "WeChat.lnk"), IsMovable: true, t0, IsNewlyAppeared: false, target);
         var match = ShortcutMatcher.FindMatch(incoming, fenced, (_, _) => (Differs: false, Locked: false), out _);
@@ -556,7 +558,7 @@ public sealed class BugFixTests : IDisposable
         // Case 1: file still sits unclaimed in storage while layout entry was hijacked to "(old) (2)".
         string inStore = Path.Combine(_store, "Telegram.lnk");
         File.WriteAllText(inStore, "updated");
-        var fence1 = new List<string> { Path.Combine(_store, "Telegram (old) (2).lnk") };
+        var fence1 = new ItemList { Path.Combine(_store, "Telegram (old) (2).lnk") };
         int healed1 = _storage.RepairCorruptedAsideEntries([fence1]);
         Assert.Equal(1, healed1);
         Assert.Equal([inStore], fence1);
@@ -564,7 +566,7 @@ public sealed class BugFixTests : IDisposable
         // Case 2: file was already ejected to Desktop on a prior boot while layout still has "(old) (2)".
         string onDesk = Path.Combine(_desk, "Discord.lnk");
         File.WriteAllText(onDesk, "ejected");
-        var fence2 = new List<string> { Path.Combine(_store, "Discord (old) (2).lnk") };
+        var fence2 = new ItemList { Path.Combine(_store, "Discord (old) (2).lnk") };
         int healed2 = _storage.RepairCorruptedAsideEntries([fence2]);
         Assert.Equal(1, healed2);
         Assert.Equal([onDesk], fence2);
@@ -638,18 +640,19 @@ public sealed class BugFixTests : IDisposable
         string exe = Path.Combine(_root, "hayaki.exe");
         File.WriteAllText(exe, "old-exe");
         string lnk = Path.Combine(_store, "Hayaki.lnk");
-        ShellOps.CreateShortcutForTest(lnk, exe);
+        TestShell.CreateShortcut(lnk, exe);
 
         string cachePath = Path.Combine(_root, "iconcache.bin");
-        var px = new IconPixels(2, 2, Enumerable.Repeat((byte)42, 16).ToArray());
-        IconCache.Load(cachePath).Save([(lnk, 48, px)]);
-        Assert.NotNull(IconCache.Load(cachePath).Get(lnk, 48));
+        List<(int, Picture)> Cached() => IconCache.Load(cachePath).Find(lnk, ItemFacts.Read(lnk).Stamp);
+        var px = new Picture(2, 2, Enumerable.Repeat((byte)42, 16).ToArray());
+        IconCache.Save(cachePath, [new CachedIcon(lnk, 48, px)]);
+        Assert.Single(Cached());
 
         // Simulate Hayaki updating its exe (new embedded icon) without modifying Hayaki.lnk itself.
         File.WriteAllText(exe, "new-exe-with-updated-icon");
         File.SetLastWriteTimeUtc(exe, DateTime.UtcNow.AddSeconds(5));
 
-        Assert.Null(IconCache.Load(cachePath).Get(lnk, 48));
+        Assert.Empty(Cached());
     }
 
     [Fact]
@@ -660,36 +663,18 @@ public sealed class BugFixTests : IDisposable
         File.WriteAllText(exe, "exe");
         File.WriteAllText(ico, "old-ico");
         string lnk = Path.Combine(_store, "App.lnk");
-        ShellOps.CreateShortcutForTest(lnk, exe, "", ico);
+        TestShell.CreateShortcut(lnk, exe, "", ico);
 
         string cachePath = Path.Combine(_root, "iconcache2.bin");
-        var px = new IconPixels(2, 2, Enumerable.Repeat((byte)7, 16).ToArray());
-        IconCache.Load(cachePath).Save([(lnk, 48, px)]);
-        Assert.NotNull(IconCache.Load(cachePath).Get(lnk, 48));
+        List<(int, Picture)> Cached() => IconCache.Load(cachePath).Find(lnk, ItemFacts.Read(lnk).Stamp);
+        var px = new Picture(2, 2, Enumerable.Repeat((byte)7, 16).ToArray());
+        IconCache.Save(cachePath, [new CachedIcon(lnk, 48, px)]);
+        Assert.Single(Cached());
 
         File.WriteAllText(ico, "new-ico-bytes");
         File.SetLastWriteTimeUtc(ico, DateTime.UtcNow.AddSeconds(5));
 
-        Assert.Null(IconCache.Load(cachePath).Get(lnk, 48));
-    }
-
-    [Fact]
-    public void Renderer_ForgetIconIsCaseInsensitiveAndForgetAllIconsClearsCache()
-    {
-        using var r = new OpenFences.Rendering.Renderer();
-        var px = new IconPixels(2, 2, Enumerable.Repeat((byte)1, 16).ToArray());
-        string key = Path.Combine(_store, "Hayaki.lnk");
-        r.AddIcon(key, 48, px);
-        Assert.True(r.HasIcon(key.ToLowerInvariant(), 48));
-
-        r.ForgetIcon(key.ToUpperInvariant());
-        Assert.False(r.HasIcon(key, 48));
-
-        r.AddIcon(key, 48, px);
-        r.AddIcon(Path.Combine(_store, "Other.lnk"), 48, px);
-        r.ForgetAllIcons();
-        Assert.False(r.HasIcon(key, 48));
-        Assert.False(r.HasIcon(Path.Combine(_store, "Other.lnk"), 48));
+        Assert.Empty(Cached());
     }
 
     // ---- Bug 7: Windows in-process shell icon cache returning stale bitmap after exe update ----
@@ -722,8 +707,8 @@ public sealed class BugFixTests : IDisposable
 
         string lnk1 = Path.Combine(_store, "TestApp.lnk");
         string lnk2 = Path.Combine(_desk, "TestApp.lnk");
-        ShellOps.CreateShortcutForTest(lnk1, appExe);
-        ShellOps.CreateShortcutForTest(lnk2, appExe);
+        TestShell.CreateShortcut(lnk1, appExe);
+        TestShell.CreateShortcut(lnk2, appExe);
 
         RunOnSta(() =>
         {
@@ -766,7 +751,7 @@ public sealed class BugFixTests : IDisposable
         File.Copy(exeA, dummyTarget, overwrite: true);
 
         string customLnk = Path.Combine(_store, "CustomIcon.lnk");
-        ShellOps.CreateShortcutForTest(customLnk, dummyTarget, "", customIconSrc);
+        TestShell.CreateShortcut(customLnk, dummyTarget, "", customIconSrc);
 
         string url = Path.Combine(_store, "Game.url");
         File.WriteAllText(url, $"[InternetShortcut]\r\nURL=https://example.com/\r\nIconFile={customIconSrc}\r\nIconIndex=0\r\n");
@@ -812,8 +797,8 @@ public sealed class BugFixTests : IDisposable
 
         string lnkIdx0 = Path.Combine(_store, "ShellIdx0.lnk");
         string lnkResId = Path.Combine(_store, "ShellRes154.lnk");
-        ShellOps.CreateShortcutForTest(lnkIdx0, cmd, "", shell32, iconIndex: 0);
-        ShellOps.CreateShortcutForTest(lnkResId, cmd, "", shell32, iconIndex: -154);
+        TestShell.CreateShortcut(lnkIdx0, cmd, "", shell32, iconIndex: 0);
+        TestShell.CreateShortcut(lnkResId, cmd, "", shell32, iconIndex: -154);
 
         var t0 = ShellOps.ReadShortcutTarget(lnkIdx0);
         var t154 = ShellOps.ReadShortcutTarget(lnkResId);

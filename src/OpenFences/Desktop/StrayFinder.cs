@@ -22,6 +22,9 @@ internal sealed class StrayFinder
     /// <summary>Starts counting again: files were on the move. Any thread.</summary>
     public void Reset() => _reset = true;
 
+    /// <summary>There are files that may turn out to be lost at one of the next looks.</summary>
+    public bool Undecided => _seen.Count > 0;
+
     /// <summary>It couldn't be dealt with: don't report it again for some minutes.</summary>
     public void Postpone(string path) => _seen[path] = (_seen.GetValueOrDefault(path).Stamp, -100);
 

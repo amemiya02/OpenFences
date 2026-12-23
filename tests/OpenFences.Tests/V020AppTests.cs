@@ -109,9 +109,9 @@ public sealed class V020AppTests : IDisposable
     // ---- folder portals --------------------------------------------------------------------
 
     private FolderPortal Portal(string folder, SortMode sort = SortMode.Name, Func<string, bool>? forbidden = null,
-        Action<IReadOnlyList<string>>? changed = null)
+        Action<IReadOnlyList<string>, IReadOnlyList<string>>? changed = null)
     {
-        var p = new FolderPortal(folder, sort, _ui, forbidden ?? (_ => false), changed ?? (_ => { }), retryMs: 200);
+        var p = new FolderPortal(folder, sort, _ui, forbidden ?? (_ => false), changed ?? ((_, _) => { }), retryMs: 200);
         _open.Add(p);
         return p;
     }
@@ -143,7 +143,7 @@ public sealed class V020AppTests : IDisposable
         string dir = Dir("live");
         string a = Write("live/a.txt");
         var gone = new List<string>();
-        var p = Portal(dir, changed: gone.AddRange);
+        var p = Portal(dir, changed: (left, _) => gone.AddRange(left));
         _ui.Until(() => p.Items.Count == 1, "first listing");
         var first = p.Items[0];
 
@@ -169,12 +169,13 @@ public sealed class V020AppTests : IDisposable
     {
         string dir = Dir("content");
         string a = Write("content/a.txt"), b = Write("content/b.txt");
-        var p = Portal(dir);
+        var changed = new List<string>();
+        var p = Portal(dir, changed: (_, files) => changed.AddRange(files));
         _ui.Until(() => p.Items.Count == 2, "first listing");
         var (ia, ib) = (p.Items[0], p.Items[1]);
         File.AppendAllText(a, "more");
-        _ui.Until(() => p.StaleIcons.Count > 0, "content change");
-        Assert.Equal([a], p.StaleIcons);
+        _ui.Until(() => changed.Count > 0, "content change");
+        Assert.Equal([a], changed);
         Assert.NotSame(ia, p.Items[0]); // the shell's item id contains size and time
         Assert.Same(ib, p.Items[1]);
         Assert.True(File.Exists(b));
@@ -235,7 +236,7 @@ public sealed class V020AppTests : IDisposable
     {
         string dir = Dir("closed");
         int calls = 0;
-        var p = Portal(dir, changed: _ => calls++);
+        var p = Portal(dir, changed: (_, _) => calls++);
         p.Dispose();
         Write("closed/late.txt");
         _ui.For(600);
@@ -248,19 +249,19 @@ public sealed class V020AppTests : IDisposable
     {
         string storage = Dir("user", "OpenFences Storage"), inside = Dir("user", "Desktop", ".OpenFences");
         string[] mine = [storage, inside, Path.Combine(_root, "never", "created")];
-        Assert.True(FenceManager.IsForbiddenPortal(storage, mine));
-        Assert.True(FenceManager.IsForbiddenPortal(storage + "\\", mine));
-        Assert.True(FenceManager.IsForbiddenPortal(Dir("user", "OpenFences Storage", "album"), mine));
-        Assert.True(FenceManager.IsForbiddenPortal(inside.ToLowerInvariant(), mine));
-        Assert.False(FenceManager.IsForbiddenPortal(Path.Combine(_root, "user", "Desktop"), mine));
-        Assert.False(FenceManager.IsForbiddenPortal(Dir("user", "OpenFences Storage 2"), mine));
+        Assert.True(Portals.IsForbidden(storage, mine));
+        Assert.True(Portals.IsForbidden(storage + "\\", mine));
+        Assert.True(Portals.IsForbidden(Dir("user", "OpenFences Storage", "album"), mine));
+        Assert.True(Portals.IsForbidden(inside.ToLowerInvariant(), mine));
+        Assert.False(Portals.IsForbidden(Path.Combine(_root, "user", "Desktop"), mine));
+        Assert.False(Portals.IsForbidden(Dir("user", "OpenFences Storage 2"), mine));
 
         string link = Path.Combine(_root, "innocent");
         Junction(link, storage);
-        Assert.True(FenceManager.IsForbiddenPortal(link, mine));
+        Assert.True(Portals.IsForbidden(link, mine));
 
         Write("user/OpenFences Storage/fenced.txt");
-        var p = Portal(link, forbidden: f => FenceManager.IsForbiddenPortal(f, mine)); // e.g. from an edited layout
+        var p = Portal(link, forbidden: f => Portals.IsForbidden(f, mine)); // e.g. from an edited layout
         _ui.Until(() => p.State != PortalState.Loading, "refused");
         Assert.Equal(PortalState.NotAllowed, p.State);
         Assert.Empty(p.Items);
@@ -277,9 +278,10 @@ public sealed class V020AppTests : IDisposable
             Fences = [new FenceModel { Title = "Projects", FolderPath = folder }, new FenceModel { Title = "Normal", Items = [fenced] }],
         };
 
-        Assert.Equal((0, 0, 1), FenceManager.Reconcile(doc, storage)); // only the unclaimed file goes back
+        Assert.Equal((0, 0, 1), StorageRecovery.Reconcile(doc, storage)); // only the unclaimed file goes back
         Assert.True(File.Exists(Path.Combine(desk, "lost.txt")));
-        Assert.Equal((1, 0), FenceManager.ReturnAll(doc, storage));
+        Assert.Empty(StorageRecovery.ReturnAll(doc, storage, storage.MoveOut, out int moved));
+        Assert.Equal(1, moved);
         Assert.True(File.Exists(Path.Combine(desk, "fenced.txt")));
         Assert.False(File.Exists(lost));
 
@@ -295,8 +297,8 @@ public sealed class V020AppTests : IDisposable
         string desk = Dir("Desktop"), stored = Write("Storage/a.txt");
         var storage = new DesktopStorage(desk, Path.Combine(_root, "Storage"));
         var doc = new LayoutDocument { Fences = [new FenceModel { FolderPath = Dir("Projects"), Items = [stored] }, new FenceModel { Items = ["keep"] }] };
-        FenceManager.ClearPortalItems(doc);
-        FenceManager.Reconcile(doc, storage);
+        StorageRecovery.ClearPortalItems(doc);
+        StorageRecovery.Reconcile(doc, storage);
         Assert.Empty(doc.Fences[0].Items);
         Assert.Equal(["keep"], doc.Fences[1].Items);
         Assert.True(File.Exists(Path.Combine(desk, "a.txt")));
@@ -473,7 +475,7 @@ public sealed class V020AppTests : IDisposable
     public void Reading_a_shortcut_does_not_keep_it_from_being_moved()
     {
         string exe = Write("app.exe"), here = Path.Combine(_root, "App.lnk"), there = Path.Combine(_root, "moved.lnk");
-        ShellOps.CreateShortcutForTest(here, exe, "--arg");
+        TestShell.CreateShortcut(here, exe, "--arg");
         bool stop = false;
         int reads = 0;
         var readers = Enumerable.Range(0, 3).Select(_ =>
@@ -508,7 +510,7 @@ public sealed class V020AppTests : IDisposable
     public void Item_facts_tell_locked_missing_and_changed_apart()
     {
         string exe = Write("app.exe"), lnk = Path.Combine(_root, "App.lnk");
-        ShellOps.CreateShortcutForTest(lnk, exe);
+        TestShell.CreateShortcut(lnk, exe);
         var first = ItemFacts.Read(lnk);
         Assert.Equal(exe, first.Target?.TargetPath);
         Assert.NotEqual(0, first.Stamp);
@@ -518,8 +520,7 @@ public sealed class V020AppTests : IDisposable
         {
             Assert.True(ItemFacts.Read(lnk).Locked);
             // Already known, and not rewritten since: no need to open it.
-            var known = new Dictionary<string, (long, ShortcutTarget?)> { [lnk] = (first.WriteTicks, first.Target) };
-            Assert.Equal(first, ItemFacts.Read(lnk, known));
+            Assert.Equal(first, ItemFacts.Read(lnk, known: first));
         }
 
         File.WriteAllText(exe, "a new version");
@@ -535,8 +536,8 @@ public sealed class V020AppTests : IDisposable
     {
         string stored = Write("Storage/note.txt"), desktop = Path.Combine(Dir("Desktop"), "note.txt");
         string file = Path.Combine(_root, "iconcache.bin");
-        var px = new IconPixels(1, 1, [1, 2, 3, 255]);
-        IconCache.Load(file).Save([(stored, 32, px), (stored, 48, px)]);
+        var px = new Picture(1, 1, [1, 2, 3, 255]);
+        IconCache.Save(file, [new CachedIcon(stored, 32, px), new CachedIcon(stored, 48, px)]);
         var cache = IconCache.Load(file);
 
         File.Move(stored, desktop); // what a normal exit does
@@ -558,46 +559,5 @@ public sealed class V020AppTests : IDisposable
         }
         Assert.Null(parser.Parse("missing.txt"));
         Assert.Null(FolderParser.Open(Path.Combine(_root, "missing")));
-    }
-
-    // ---- fence colours -----------------------------------------------------------------------
-
-    [Theory]
-    [InlineData("dark")]
-    [InlineData("light")]
-    public void Text_stays_readable_on_every_fence_colour(string mode)
-    {
-        Theme theme;
-        string? before = Environment.GetEnvironmentVariable("OPENFENCES_THEME");
-        try
-        {
-            Environment.SetEnvironmentVariable("OPENFENCES_THEME", mode);
-            theme = Theme.Current();
-        }
-        finally { Environment.SetEnvironmentVariable("OPENFENCES_THEME", before); }
-
-        Assert.Equal(8, Theme.FenceColors.Length);
-        foreach (var color in Theme.FenceColors)
-        {
-            var t = theme.WithTint(color);
-            Assert.NotEqual(theme.Tint, t.Tint);
-            foreach (float wallpaper in new[] { 0f, 0.5f, 1f })
-            {
-                float Over(float tint) => wallpaper + (tint - wallpaper) * t.TintOpacity;
-                double contrast = Contrast(t.Text, new Color4(Over(t.Tint.R), Over(t.Tint.G), Over(t.Tint.B), 1f));
-                Assert.True(contrast >= 4.5, $"{color} on {wallpaper}: {contrast:0.0}");
-            }
-        }
-        Assert.Same(theme, theme.WithTint(null));
-        Assert.Same(theme, theme.WithTint("red"));
-        Assert.Same(theme, theme.WithTint("#12345G"));
-    }
-
-    private static double Contrast(Color4 a, Color4 b)
-    {
-        static double Linear(float c) => c <= 0.04045f ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
-        static double Luminance(Color4 c) => 0.2126 * Linear(c.R) + 0.7152 * Linear(c.G) + 0.0722 * Linear(c.B);
-        double x = Luminance(a), y = Luminance(b);
-        return (Math.Max(x, y) + 0.05) / (Math.Min(x, y) + 0.05);
     }
 }

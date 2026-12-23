@@ -3,6 +3,7 @@
     <Project Path="src/OpenFences/OpenFences.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/OpenFences.Bench/OpenFences.Bench.csproj" />
     <Project Path="tests/OpenFences.Tests/OpenFences.Tests.csproj" />
   </Folder>
 </Solution>

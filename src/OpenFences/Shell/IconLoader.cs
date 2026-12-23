@@ -2,11 +2,9 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using OpenFences.Desktop;
 using OpenFences.Interop;
+using OpenFences.Rendering;
 
 namespace OpenFences.Shell;
-
-/// <summary>Premultiplied BGRA, top-down.</summary>
-public sealed record IconPixels(int Width, int Height, byte[] Bgra);
 
 /// <summary>
 /// Extracts icons/thumbnails on a background STA thread via IShellItemImageFactory so slow
@@ -16,9 +14,9 @@ public sealed record IconPixels(int Width, int Height, byte[] Bgra);
 /// </summary>
 public sealed class IconLoader : IDisposable
 {
-    private const uint SIIGBF_RESIZETOFIT = 0x0, SIIGBF_BIGGERSIZEOK = 0x1, SIIGBF_ICONONLY = 0x4, SIIGBF_SCALEUP = 0x100;
+    private const uint SIIGBF_RESIZETOFIT = 0x0;
 
-    private readonly BlockingCollection<(Pidl Pidl, int Size, Action<IconPixels?> Done)> _queue = new(new ConcurrentStack<(Pidl, int, Action<IconPixels?>)>());
+    private readonly BlockingCollection<(Pidl Pidl, int Size, Action<Picture?> Done)> _queue = new(new ConcurrentStack<(Pidl, int, Action<Picture?>)>());
     private readonly SynchronizationContext _ui;
     private volatile bool _disposed;
 
@@ -39,23 +37,23 @@ public sealed class IconLoader : IDisposable
         }
     }
 
-    public void Request(Pidl pidl, int size, Action<IconPixels?> done) => _queue.Add((pidl, size, done));
+    public void Request(Pidl pidl, int size, Action<Picture?> done) => _queue.Add((pidl, size, done));
 
     private void Run()
     {
         foreach (var (pidl, size, done) in _queue.GetConsumingEnumerable())
         {
             if (_disposed) continue; // nobody wants the rest of the queue any more
-            IconPixels? px = null;
+            Picture? px = null;
             long t0 = Environment.TickCount64;
-            try { px = Load(pidl, size); } catch { /* broken shell extension: fall back to placeholder */ }
+            try { px = Load(pidl, size)?.FitTo(size); } catch { /* broken shell extension: fall back to placeholder */ }
             long ms = Environment.TickCount64 - t0;
             if (ms > 1000) App.Log.Info($"Slow icon: {ShellOps.ParsingName(pidl)} took {ms} ms.");
             _ui.Post(_ => done(px), null);
         }
     }
 
-    internal static unsafe IconPixels? Load(Pidl pidl, int size)
+    internal static unsafe Picture? Load(Pidl pidl, int size)
     {
         // Bypass shell32's process-global icon cache for .exe/.ico files and shortcuts pointing to
         // them: IShellItemImageFactory keeps returning the first bitmap it ever extracted for a path
@@ -77,7 +75,7 @@ public sealed class IconLoader : IDisposable
         finally { ComHelper.Dispose(factory); }
     }
 
-    private static IconPixels? TryLoadDirect(string? path, int size)
+    private static Picture? TryLoadDirect(string? path, int size)
     {
         if (string.IsNullOrEmpty(path) || size <= 0) return null;
         if (DesktopStorage.IsShortcut(path))
@@ -117,7 +115,7 @@ public sealed class IconLoader : IDisposable
         public uint Pad0, Pad1, Pad2;
     }
 
-    private static unsafe IconPixels? TryExtractIconFromFile(string file, int index, int size)
+    private static unsafe Picture? TryExtractIconFromFile(string file, int index, int size)
     {
         uint count = Native.PrivateExtractIconsW(file, index, size, size, out nint hIcon, out _, 1, 0);
         if (count == 0 || count == uint.MaxValue || hIcon == 0)
@@ -182,7 +180,7 @@ public sealed class IconLoader : IDisposable
                         FixAlpha(bits);
                     }
 
-                    return new IconPixels(w, h, bits);
+                    return new Picture(w, h, bits);
                 }
                 finally
                 {
@@ -214,7 +212,7 @@ public sealed class IconLoader : IDisposable
         },
     };
 
-    private static unsafe IconPixels? Extract(nint hbmp)
+    private static unsafe Picture? Extract(nint hbmp)
     {
         BITMAP bm;
         // IShellItemImageFactory always hands back a 32bpp DIB section; anything else is unusable.
@@ -231,7 +229,7 @@ public sealed class IconLoader : IDisposable
             src.Slice(sy * stride, w * 4).CopyTo(dst.AsSpan(y * w * 4));
         }
         FixAlpha(dst);
-        return new IconPixels(w, h, dst);
+        return new Picture(w, h, dst);
     }
 
     /// <summary>

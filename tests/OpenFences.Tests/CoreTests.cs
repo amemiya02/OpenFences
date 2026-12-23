@@ -99,11 +99,13 @@ public class FenceGridTests
     [Fact]
     public void Columns_and_rows_follow_width()
     {
-        var g = new FenceGrid(CellW: 80, CellH: 100, ContentW: 330, Count: 9);
+        var g = new FenceGrid(MinCellW: 80, CellH: 100, Width: 330, Count: 9);
         Assert.Equal(4, g.Columns);
         Assert.Equal(3, g.Rows);
-        Assert.Equal(300, g.ContentHeight);
-        Assert.Equal(5, g.OffsetX); // (330 - 320) / 2
+        Assert.Equal(300, g.Height);
+        // The columns share the whole width, and every pixel belongs to the cell that is drawn there.
+        Assert.Equal((0, 330), (g.Cell(0).X, g.Cell(3).Right));
+        for (int x = 0; x < 330; x++) Assert.True(g.Cell(g.HitTest(x, 0)).Contains(x, 0));
     }
 
     [Fact]
@@ -125,15 +127,6 @@ public class FenceGridTests
         Assert.Equal(6, g.InsertionIndex(300, 150)); // clamped to Count
     }
 
-    [Fact]
-    public void Navigation_is_clamped()
-    {
-        var g = new FenceGrid(80, 100, 320, 6);
-        Assert.Equal(0, g.Navigate(-1, 1, 0));
-        Assert.Equal(5, g.Navigate(1, 0, 1));
-        Assert.Equal(5, g.Navigate(5, 1, 0));
-        Assert.Equal(0, g.Navigate(1, 0, -1));
-    }
 }
 
 public class PlacementTests
@@ -168,6 +161,17 @@ public class PlacementTests
         var r = Placement.Restore(new RectI(10, 10, 200, 100), old.WorkArea, 96, now);
         Assert.Equal(300, r.W);
         Assert.Equal(150, r.H);
+    }
+
+    /// <summary>A fence of one pixel can neither be painted nor found.</summary>
+    [Theory, InlineData(300, 1), InlineData(1, 200), InlineData(0, 0), InlineData(-5, 40)]
+    public void A_damaged_size_is_replaced(int w, int h)
+    {
+        var m = new MonitorDesc("A", new RectI(0, 0, 1920, 1080), new RectI(0, 0, 1920, 1040), 96, true);
+        var r = Placement.Restore(new RectI(10, 10, w, h), m.WorkArea, 96, m);
+        Assert.Equal((300, 220), (r.W, r.H));
+        r = Placement.Restore(new RectI(10, 10, 300, 200), m.WorkArea, 4_000_000_000, m); // a damaged scaling
+        Assert.Equal((300, 220), (r.W, r.H));
     }
 
     [Fact]
@@ -208,6 +212,32 @@ public class WallpaperMathTests
         Assert.Equal(Target, WallpaperMath.Place(WallpaperPosition.Stretch, 10, 10, Target));
         var c = WallpaperMath.Place(WallpaperPosition.Center, 100, 50, Target);
         Assert.Equal(new RectF(910, 515, 100, 50), c);
+    }
+
+    [Theory]
+    [InlineData(1, 1, 3)]
+    [InlineData(1, 40, 10)]
+    [InlineData(37, 5, 10)]
+    [InlineData(64, 48, 1)]
+    [InlineData(50, 50, 90)]
+    public void Box_blur_is_the_exact_average_of_the_window(int w, int h, int r)
+    {
+        var rng = new Random(w + h);
+        var px = Enumerable.Range(0, w * h).Select(i => i % 7 == 0 ? 0xFFFFFFFF : (uint)rng.NextInt64(1L << 32)).ToArray();
+        uint[] Average(uint[] from, int dx, int dy) => Enumerable.Range(0, w * h).Select(at =>
+        {
+            uint result = 0;
+            for (int shift = 0; shift < 32; shift += 8)
+            {
+                long sum = 0;
+                for (int i = -r; i <= r; i++) sum += from[Math.Clamp(at / w + i * dy, 0, h - 1) * w + Math.Clamp(at % w + i * dx, 0, w - 1)] >> shift & 255;
+                result |= (uint)(sum / (2 * r + 1)) << shift;
+            }
+            return result;
+        }).ToArray();
+        var expected = Average(Average(px, 1, 0), 0, 1);
+        BoxBlur.Blur(px, w, h, r, passes: 1);
+        Assert.Equal(expected, px);
     }
 
     [Fact]

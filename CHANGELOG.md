@@ -4,6 +4,54 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-23
+
+### Added
+- **Undo.** <kbd>Ctrl</kbd>+<kbd>Z</kbd>, or *Undo: …* in the fence and tray menus, takes back moving items
+  into, out of and between fences, sorting, and removing a fence with everything in it: 30 steps, until
+  OpenFences exits. Deleted files come back from the Recycle Bin, as before.
+- **Paste** (<kbd>Ctrl</kbd>+<kbd>V</kbd>, or the fence menu) puts copied or cut files into a fence.
+- **Selection rectangle.** Drag from an empty spot in a fence, as on the desktop.
+- Fences scroll while you drag a selection or files to their upper or lower edge.
+- **More keys:** <kbd>Tab</kbd> goes to the next fence, <kbd>PgUp</kbd>/<kbd>PgDn</kbd>, <kbd>Ctrl</kbd>+<kbd>Space</kbd>,
+  <kbd>Alt</kbd>+<kbd>Enter</kbd> for properties, and <kbd>F2</kbd> renames the fence if no item is selected.
+- A portal whose folder is missing shows its path and a *Change folder…* button. A rolled-up fence shows how
+  many items it holds.
+- **Windows' contrast themes** are followed.
+
+### Changed
+- **A fence moves by its title bar.** Its empty space now starts a selection. An empty fence can still be
+  dragged anywhere.
+- **Shorter menus.** *Appearance* has transparency, colour and icon size, and *Apply to all fences* for all
+  three at once. The tray menu's options are under *Settings*.
+- **Names stay readable on any wallpaper.** The text turns black or white where the theme's own colour
+  has too little contrast, with a halo in transparent fences.
+- **Painting a fence takes 0.3 to 0.45 ms instead of 3.2 to 3.5 ms.** Texts and symbols are drawn once and
+  then reused.
+- **Less work while idle.** With 3,000 fenced files, 2 system calls every 3 s instead of 106.
+- **About 20 % less private memory.**
+- The names of new files that appear all the time (a sync, an unpacking archive) are shown after 1 s at the
+  latest. Every change used to put it off again.
+- `openfences.log` starts anew above 1 MB. The previous part is kept as `openfences.log.old`.
+
+### Fixed
+- **An arrow key after <kbd>Ctrl</kbd>+<kbd>A</kbd> left everything selected,** so <kbd>Del</kbd> deleted all items instead of one.
+- **A name typed for an item or a fence was lost when you clicked in a fence.** It counts now, as in Explorer.
+- **Fences shrank a little each time the display scaling changed** and changed back.
+- **Replacing a file could leave a copy named `(old)` behind** if OpenFences exited, or the fence was removed,
+  while the question was open. No file moves now until all questions are answered.
+- **Dragging a selected item with <kbd>Ctrl</kbd> copies it.** It was deselected instead, and nothing was dragged.
+- **<kbd>Del</kbd> and other keys worked on the selected items of a rolled-up fence,** where nobody sees them.
+- <kbd>AltGr</kbd> + <kbd>A</kbd>, <kbd>C</kbd> or <kbd>X</kbd> type letters on some keyboards, and no longer select, copy or cut.
+- Holding <kbd>Enter</kbd> down opened the selected items again and again.
+- **<kbd>Ctrl</kbd> + mouse wheel did nothing on touchpads and mice with fine scrolling.**
+- <kbd>↑</kbd> in the first row no longer jumps to the first item.
+
+### Removed
+- `--bench` and `OPENFENCES_RENDER`. Measuring is in `tests/OpenFences.Bench`, which also makes the README's
+  screenshots.
+- The undocumented switches `--probe-…` and `--update-now`.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
@@ -350,6 +398,8 @@ First public preview.
 - After Explorer restarts, fences reattach automatically, but this path has had less real-world
   testing than the others.
 
+[0.2.1]: https://github.com/amemiya02/OpenFences/releases/tag/v0.2.1
+[0.2.0]: https://github.com/amemiya02/OpenFences/releases/tag/v0.2.0
 [0.1.9]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.9
 [0.1.8]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.8
 [0.1.7]: https://github.com/amemiya02/OpenFences/releases/tag/v0.1.7

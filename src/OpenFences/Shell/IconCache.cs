@@ -1,6 +1,7 @@
 using System.Text;
 using OpenFences.App;
 using OpenFences.Core;
+using OpenFences.Rendering;
 
 namespace OpenFences.Shell;
 
@@ -19,69 +20,46 @@ internal sealed class IconCache
     private const int Version = 1;
     private const int MaxEntries = 2048;
 
-    private readonly string _path;
-    private readonly Dictionary<(string Name, int Size), (long Stamp, IconPixels Px)> _entries;
-
-    private IconCache(string path, Dictionary<(string, int), (long, IconPixels)> entries)
-    {
-        _path = path;
-        _entries = entries;
-    }
-
-    public IconPixels? Get(string name, int size) =>
-        Find(name, ItemFacts.Read(name).Stamp).FirstOrDefault(e => e.Size == size).Px;
+    private readonly Dictionary<string, List<(int Size, long Stamp, Picture Px)>> _entries = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>The icons (one per size) of an item whose file and target look like <paramref name="stamp"/> now.</summary>
-    public List<(int Size, IconPixels Px)> Find(string name, long stamp) =>
-        _entries.Where(e => e.Value.Stamp == stamp && e.Key.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-            .Select(e => (e.Key.Size, e.Value.Px)).ToList();
-
-    private sealed class KeyComparer : IEqualityComparer<(string Name, int Size)>
-    {
-        public static readonly KeyComparer Instance = new();
-        public bool Equals((string Name, int Size) x, (string Name, int Size) y) =>
-            x.Size == y.Size && string.Equals(x.Name, y.Name, StringComparison.OrdinalIgnoreCase);
-        public int GetHashCode((string Name, int Size) obj) =>
-            HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Name), obj.Size);
-    }
+    public List<(int Size, Picture Px)> Find(string name, long stamp) =>
+        _entries.TryGetValue(name, out var icons) ? icons.Where(i => i.Stamp == stamp).Select(i => (i.Size, i.Px)).ToList() : [];
 
     public static IconCache Load(string path)
     {
-        var entries = new Dictionary<(string, int), (long, IconPixels)>(KeyComparer.Instance);
+        var cache = new IconCache();
         try
         {
-            if (File.Exists(path))
+            if (!File.Exists(path)) return cache;
+            using var r = new BinaryReader(File.OpenRead(path), Encoding.UTF8);
+            if (r.ReadUInt32() != Magic || r.ReadInt32() != Version) return cache;
+            int n = r.ReadInt32();
+            for (int i = 0; i < n && i < MaxEntries; i++)
             {
-                using var r = new BinaryReader(File.OpenRead(path), Encoding.UTF8);
-                if (r.ReadUInt32() == Magic && r.ReadInt32() == Version)
-                {
-                    int n = r.ReadInt32();
-                    for (int i = 0; i < n && i < MaxEntries; i++)
-                    {
-                        string name = r.ReadString();
-                        int size = r.ReadInt32(), w = r.ReadInt32(), h = r.ReadInt32();
-                        long stamp = r.ReadInt64();
-                        if (w is <= 0 or > 512 || h is <= 0 or > 512) break; // corrupt: keep what was read
-                        var px = r.ReadBytes(w * h * 4);
-                        if (px.Length != w * h * 4) break;
-                        entries[(name, size)] = (stamp, new IconPixels(w, h, px));
-                    }
-                }
+                string name = r.ReadString();
+                int size = r.ReadInt32(), w = r.ReadInt32(), h = r.ReadInt32();
+                long stamp = r.ReadInt64();
+                if (w is <= 0 or > 512 || h is <= 0 or > 512) break; // corrupt: keep what was read
+                var px = r.ReadBytes(w * h * 4);
+                if (px.Length != w * h * 4) break;
+                if (!cache._entries.TryGetValue(name, out var icons)) cache._entries[name] = icons = new(1);
+                icons.Add((size, stamp, new Picture(w, h, px)));
             }
         }
         catch (Exception ex) // corrupt or unreadable: start empty, never fail start-up over a cache
         {
             Log.Info($"Icon cache unreadable ({ex.GetType().Name}: {ex.Message}); icons are extracted fresh.");
-            entries.Clear();
+            cache._entries.Clear();
             try { File.Delete(path); } catch (Exception) { /* rewritten on the next save anyway */ }
         }
-        return new IconCache(path, entries);
+        return cache;
     }
 
-    /// <summary>Replaces the cache with exactly these icons (the ones fences show now).</summary>
-    public void Save(IReadOnlyList<(string Name, int Size, IconPixels Px)> icons)
+    /// <summary>Writes a cache with exactly these icons (the ones fences show now).</summary>
+    public static void Save(string path, IReadOnlyList<CachedIcon> icons)
     {
-        string tmp = _path + ".tmp";
+        string tmp = path + ".tmp";
         try
         {
             using (var w = new BinaryWriter(File.Create(tmp), Encoding.UTF8))
@@ -92,16 +70,16 @@ internal sealed class IconCache
                 w.Write(n);
                 for (int i = 0; i < n; i++)
                 {
-                    var (name, size, px) = icons[i];
+                    var (name, size, px, stamp) = icons[i];
                     w.Write(name);
                     w.Write(size);
                     w.Write(px.Width);
                     w.Write(px.Height);
-                    w.Write(ItemFacts.Read(name).Stamp);
+                    w.Write(stamp ?? ItemFacts.Read(name).Stamp);
                     w.Write(px.Bgra);
                 }
             }
-            File.Move(tmp, _path, overwrite: true);
+            File.Move(tmp, path, overwrite: true);
         }
         catch (Exception ex)
         {
@@ -109,6 +87,9 @@ internal sealed class IconCache
         }
     }
 }
+
+/// <param name="Stamp">See <see cref="ItemFacts"/>; null = not known.</param>
+internal readonly record struct CachedIcon(string Name, int Size, Picture Px, long? Stamp = null);
 
 /// <summary>What decides an item's icon. Reading it opens the file and may wait for an unreachable server: not on the UI thread.</summary>
 /// <param name="WriteTicks">Last write of the file itself (UTC); 0 = missing or virtual.</param>
@@ -120,14 +101,13 @@ internal sealed class IconCache
 /// </param>
 internal readonly record struct ItemFacts(string Path, long WriteTicks, ShortcutTarget? Target, bool Locked, long Stamp)
 {
-    /// <param name="known">Targets read earlier, valid while the shortcut's last write is the same.</param>
-    public static ItemFacts Read(string path, IReadOnlyDictionary<string, (long WriteTicks, ShortcutTarget? Target)>? known = null)
+    /// <param name="known">Read earlier: a shortcut's target is still the same if its last write is.</param>
+    public static ItemFacts Read(string path, ItemFacts known = default)
     {
         var (stamp, write) = FileStamp(path);
         if (stamp == 0 || !Desktop.DesktopStorage.IsShortcut(path)) return new ItemFacts(path, write, null, false, stamp);
         bool locked = false;
-        var target = known is not null && known.TryGetValue(path, out var k) && k.WriteTicks == write
-            ? k.Target : ShellOps.ReadShortcutTarget(path, out locked);
+        var target = known.WriteTicks == write ? known.Target : ShellOps.ReadShortcutTarget(path, out locked);
         if (target is { } t)
         {
             if (t.IconPath.Length > 0) stamp ^= HashMix(FileStamp(t.IconPath).Stamp);
